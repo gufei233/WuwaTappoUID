@@ -86,6 +86,9 @@ async def import_sessions() -> None:
         old_account = await Store.account(account.id)
         if old_account is not None:
             account.subscribed = old_account.subscribed
+            account.subscribe_threshold = old_account.subscribe_threshold
+            account.subscribe_roles = old_account.subscribe_roles
+            account.subscribe_role_names = old_account.subscribe_role_names
             account.info = UserInfo.model_validate_json(account.info).merge_saved(old_account.info).model_dump_json()
             if old_account.sdk_owner_id != owner:
                 account.sdk_token = old_account.sdk_token

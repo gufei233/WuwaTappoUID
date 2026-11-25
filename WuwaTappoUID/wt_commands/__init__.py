@@ -19,12 +19,13 @@ from ..runtime import login, resources, schedule_resource_retry, service
 from ..utils.api import with_read_cache
 from ..utils.backpack import BagFilter
 from ..utils.buttons import query_buttons
-from ..utils.command_text import command_hint, command_prefix
+from ..utils.command_text import command_hint
 from ..utils.help_card import help_text, render_bytes
 from ..utils.lifecycle import tracked
 from ..utils.render_cache import HelpImageCache
 from ..utils.schema import ApiError, AuthenticationError, DataError, NetworkError, WuwaError
 from ..utils.statistics import StatisticsPeriod
+from ..utils.subscription import SubscriptionOptions
 from ..utils.synthesis import SynthesisOptions
 
 
@@ -157,17 +158,15 @@ async def _execute_command(bot: Bot, event: Event, request_scope: AsyncExitStack
         elif command == "背包":
             replies = await service.query(event, bag=True, filters=BagFilter.parse(argument))
         elif command == "图鉴":
-            kinds = {"角色": "character", "配件": "accessory", "表情": "emote"}
-            if argument and argument not in kinds:
-                raise WuwaError(f"用法：{command_prefix()}{command} [角色/配件/表情]；不带参数查看全部分类。")
-            kind = kinds[argument] if argument else None
-            replies = await service.atlas(event, kind)
+            replies = await service.atlas(event, BagFilter.parse(argument, atlas=True))
+        elif command == "订阅":
+            replies = [await service.subscribe(event, True, SubscriptionOptions.parse(argument))]
         elif argument:
             raise WuwaError(command_hint("这条命令不需要参数，可发送 wt帮助 查看用法。"))
         elif command == "查看":
             replies = [await service.view_accounts(event)]
-        elif command in ("订阅", "取消订阅"):
-            replies = [await service.subscribe(event, command == "订阅")]
+        elif command == "取消订阅":
+            replies = [await service.subscribe(event, False)]
         elif command == "信息":
             replies = await service.info(event)
         elif command == "次数":

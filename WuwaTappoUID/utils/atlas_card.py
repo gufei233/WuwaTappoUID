@@ -48,6 +48,7 @@ class AtlasItem:
     rarity: str
     image: bytes | LocalImage | None
     quantity: int = 0
+    collected: bool = False
 
 
 @dataclass
@@ -97,6 +98,15 @@ def composed_tile(item: AtlasItem, rarity: str) -> Image.Image:
     return images.put(key, tile)
 
 
+def _star_points(cx: float, cy: float, outer: float, inner: float) -> list[tuple[float, float]]:
+    points: list[tuple[float, float]] = []
+    for index in range(10):
+        angle = -math.pi / 2 + index * math.pi / 5
+        radius = outer if index % 2 == 0 else inner
+        points.append((cx + math.cos(angle) * radius, cy + math.sin(angle) * radius))
+    return points
+
+
 def draw_tile(canvas: Image.Image, draw: ImageDraw.ImageDraw, item: AtlasItem, x: float, y: float) -> None:
     rarity = item.rarity if item.rarity in RARITIES else "common"
     tile = composed_tile(item, rarity)
@@ -107,6 +117,11 @@ def draw_tile(canvas: Image.Image, draw: ImageDraw.ImageDraw, item: AtlasItem, x
     tail_color = SOFT if item.quantity else (214, 199, 182)
     draw_text(draw, x + CELL_W / 2, y + 80, 17, ellipsize(head, 13, 90), 13, name_color, align="center")
     draw_text(draw, x + CELL_W / 2, y + 97, 15, ellipsize(tail, 11, 90), 11, tail_color, align="center")
+    if item.collected and item.quantity > 0:
+        cx, cy = s(x + 15), s(y + 11)
+        r = s(8)
+        draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(253, 246, 226), outline=(226, 172, 78), width=max(1, s(1)))
+        draw.polygon(_star_points(cx, cy, s(5.2), s(2.3)), fill=(232, 158, 56))
     if item.quantity > 1:
         label = str(item.quantity)
         badge_w = max(24, len(label) * 9 + 10)

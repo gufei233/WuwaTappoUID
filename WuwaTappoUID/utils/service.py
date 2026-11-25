@@ -57,6 +57,7 @@ from .schema import (
     Item,
     MaintenanceError,
     NetworkError,
+    OpenResult,
     OperationStopped,
     SdkLogin,
     Side,
@@ -66,6 +67,13 @@ from .schema import (
 )
 from .settings import chest_task_hours, max_click_increment, record_retention_days, retry_limit, settings
 from .statistics import CHINA, ChestStatistics, StatisticsPeriod
+from .subscription import (
+    DEFAULT_THRESHOLD,
+    SubscriptionOptions,
+    effective_threshold,
+    parse_role_ids,
+    short_role_names,
+)
 from .synthesis import SynthesisOptions
 
 if TYPE_CHECKING:
@@ -433,6 +441,9 @@ class Service:
         if saved is not None:
             account.token = saved.token
             account.subscribed = saved.subscribed
+            account.subscribe_threshold = saved.subscribe_threshold
+            account.subscribe_roles = saved.subscribe_roles
+            account.subscribe_role_names = saved.subscribe_role_names
             account.token_expires_at = saved.token_expires_at
             account.token_renew_after = saved.token_renew_after
             account.token_state = saved.token_state
@@ -654,6 +665,8 @@ class Service:
                 stopped = task is not None and task.owner_id == owner and task.status in ("active", "paused")
                 if stopped:
                     await self.finish(task, "stopped", "已删除绑定，自动开箱已停止", notify=False)
+                else:
+                    await self.queue_results(target.id)
                 remaining = [a for a in accounts if a.id != target.id]
                 replacement = remaining[0].id if remaining else None
                 finalized_notices = await Store.delete_link(owner, target.id, replacement)
@@ -730,7 +743,13 @@ class Service:
             + ("\n" + self.expired_message(target, owner) if target.token_state == "expired" else "")
         )
 
-    async def subscribe(self, event: Event, enabled: bool) -> str:
+    async def subscribe(self, event: Event, enabled: bool, options: SubscriptionOptions | None = None) -> str:
+        role_ids, role_names = (
+            self.cards.resolve_subscribe_roles(options.roles)
+            if enabled and options is not None and options.roles
+            else (set(), "")
+        )
+        threshold = options.threshold if enabled and options is not None else DEFAULT_THRESHOLD
         async with self.user_lock(identity(event.bot_id, event.user_id)):
             binding, account = await self.bound(event)
             async with self.account_lock(account.id):
@@ -740,15 +759,31 @@ class Service:
                 if task is not None and task.status in ("active", "paused") and task.owner_id != binding.id:
                     raise WuwaError("当前账号的任务属于另一用户，请由任务所属用户修改订阅。")
                 account.subscribed = enabled
+                account.subscribe_threshold = threshold
+                account.subscribe_roles = json.dumps(sorted(role_ids), separators=(",", ":")) if role_ids else ""
+                account.subscribe_role_names = role_names if enabled else ""
                 await Store.save(account)
                 if enabled:
                     await self.queue_results(account.id)
         self.wake_notices()
-        return f"CUID {mask_cuid(account.cuid)}：" + (
-            "已开启每满10次推送；中断或任务结束时也会补发已有结果。"
-            if enabled
-            else "已关闭每满10次推送，改为任务结束汇总；中断时仍补发已有结果。"
-        )
+        prefix = f"CUID {mask_cuid(account.cuid)}："
+        if not enabled:
+            return prefix + "已关闭中途推送，改为任务结束汇总；中断时仍补发已有结果。"
+        if role_names:
+            return (
+                prefix
+                + f"已开启「{role_names}」每满 {threshold} 次推送（其余角色不推送）；中断或任务结束时补发剩余目标结果。"
+            )
+        return prefix + f"已开启每满 {threshold} 次推送；中断或任务结束时也会补发已有结果。"
+
+    def _record_matches_roles(self, record: ChestRecord, roles: set[str]) -> bool:
+        if not record.result:
+            return False
+        try:
+            opened = OpenResult.model_validate_json(record.result)
+        except (ValidationError, ValueError):
+            return False
+        return self.cards.item_role(Item(asset_id=opened.asset_id, asset_name=opened.asset_name)) in roles
 
     async def queue_results(self, key: str, *, force: bool = False, reason: str = "") -> None:
         """调用方持有账号锁；结果归入通知和 notice_id 在同一事务落库。"""
@@ -761,16 +796,34 @@ class Service:
         info = UserInfo.model_validate_json(account.info) if account.info else None
         task = await Store.task(key)
         unbound = not account.token and account.token_state == "expired"
+        roles = parse_role_ids(account.subscribe_roles) if account.subscribed else None
+        threshold = effective_threshold(account.subscribe_threshold)
+        role_label = short_role_names(account.subscribe_role_names) if roles is not None else ""
+        role_prefix = f"{role_label} · " if role_label else ""
         for (run_id, subscription_id), records in grouped.items():
+            if roles is not None:
+                matched: list[ChestRecord] = []
+                skipped: list[ChestRecord] = []
+                for record in records:
+                    if self._record_matches_roles(record, roles):
+                        matched.append(record)
+                    else:
+                        record.notice_id = "filtered"
+                        skipped.append(record)
+                if skipped:
+                    await Store.save(*skipped)
+                records = matched
             send_rest = force or unbound or task is None or task.run_id != run_id or task.status != "active"
-            while records and (send_rest or account.subscribed and len(records) >= 10):
-                # 订阅按十件推送；未订阅保留整轮通知，绘图入口按页绘制。
-                size = min(len(records), 10) if account.subscribed else len(records)
+            while records and (send_rest or account.subscribed and len(records) >= threshold):
+                # 订阅按设定件数推送；未订阅保留整轮通知，绘图入口按页绘制。
+                size = min(len(records), threshold) if account.subscribed else len(records)
                 batch, records = records[:size], records[size:]
+                head = f"{reason} · " if reason else ""
+                stamp = date_text(batch[-1].created_at)
                 text = (
-                    f"本次 {len(batch)} 个 · 账号已解绑，未判定物品不标 NEW"
+                    f"{role_prefix}本次 {len(batch)} 个 · 账号已解绑，未判定物品不标 NEW"
                     if unbound
-                    else f"{reason + ' · ' if reason else ''}本次 {len(batch)} 个 · {date_text(batch[-1].created_at)}"
+                    else f"{head}{role_prefix}本次 {len(batch)} 个 · {stamp}"
                 )
                 notice = Notice(
                     subscription_id=subscription_id,
@@ -810,14 +863,14 @@ class Service:
         self.wake_notices()
         return answer
 
-    async def atlas(self, event: Event, kind: str | None = None) -> list[str | bytes]:
+    async def atlas(self, event: Event, filters: BagFilter | None = None) -> list[str | bytes]:
         owner = identity(event.bot_id, event.user_id)
         async with self.user_lock(owner):
             _, account = await self.bound(event)
             async with self.account_lock(account.id):
                 await self.refresh(account)
                 items = await self.read_bag(account)
-        images: list[str | bytes] = list(await self.cards.atlas(account, items, event, kind))
+        images: list[str | bytes] = list(await self.cards.atlas(account, items, event, filters))
         self.wake_notices()
         return images
 

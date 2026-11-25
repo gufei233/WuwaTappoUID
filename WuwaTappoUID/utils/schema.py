@@ -222,6 +222,8 @@ class Item(BaseModel):
     quantity: int = 1
     rarity: str | int | None = None
     role_id: str | int = 0
+    series_name: str | int = ""
+    series_id: str | int = ""
     is_collect: Literal[0, 1] = 0
 
 

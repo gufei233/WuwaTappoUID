@@ -32,7 +32,7 @@ class HistoryArchive:
             .correlate(ChestRecord)
             .exists()
         )
-        completed_notice = or_(ChestRecord.notice_id == "legacy", delivered)
+        completed_notice = or_(col(ChestRecord.notice_id).in_(["legacy", "filtered"]), delivered)
         eligible = or_(
             and_(ChestRecord.state == "success", completed_notice),
             ChestRecord.state != "success",

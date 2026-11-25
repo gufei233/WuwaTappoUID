@@ -35,6 +35,7 @@ from sqlmodel import Field, SQLModel, col, select
 from .command_text import command_hint
 from .diagnostics import timed
 from .schema import DatabaseSchemaError, DataError, OpenResult, UserInfo
+from .subscription import short_role_names, subscription_label
 
 
 def new_id() -> str:
@@ -63,7 +64,14 @@ class Account(SQLModel, table=True):
     sdk_expires_at: float = 0
     sdk_owner_id: str = Field(default="", max_length=64)
     subscribed: bool = False
+    subscribe_threshold: int = 10
+    subscribe_roles: str = Field(default="", sa_column=Column(Text, nullable=False))
+    subscribe_role_names: str = Field(default="", max_length=128)
     bag_snapshot: str = Field(default="", sa_column=Column(Text, nullable=False), repr=False)
+
+    @property
+    def subscription_text(self) -> str:
+        return subscription_label(self.subscribed, self.subscribe_threshold, self.subscribe_role_names)
 
     def clear_sdk(self) -> None:
         self.sdk_token = self.sdk_openid = self.sdk_username = self.sdk_owner_id = ""
@@ -253,6 +261,9 @@ ADDED_COLUMNS = {
         "sdk_expires_at": "FLOAT NOT NULL DEFAULT 0",
         "sdk_owner_id": "VARCHAR(64) NOT NULL DEFAULT ''",
         "subscribed": "BOOLEAN NOT NULL DEFAULT FALSE",
+        "subscribe_threshold": "INTEGER NOT NULL DEFAULT 10",
+        "subscribe_roles": "TEXT NOT NULL DEFAULT ''",
+        "subscribe_role_names": "VARCHAR(128) NOT NULL DEFAULT ''",
         "token_expires_at": "FLOAT NOT NULL DEFAULT 0",
         "token_renew_after": "FLOAT NOT NULL DEFAULT 0",
         "token_state": "VARCHAR(32) NOT NULL DEFAULT 'ready'",
@@ -572,12 +583,19 @@ class Store:
             grouped: dict[tuple[str, int], list[ChestRecord]] = {}
             for record in result.scalars().all():
                 grouped.setdefault((record.run_id, record.subscription_id), []).append(record)
+            role_prefix = (
+                f"{short} · "
+                if account is not None
+                and account.subscribed
+                and (short := short_role_names(account.subscribe_role_names))
+                else ""
+            )
             changed: list[str] = []
             for (_, subscription_id), records in grouped.items():
                 notice = Notice(
                     account_id=account_id,
                     subscription_id=subscription_id,
-                    text=f"本次 {len(records)} 个 · 账号已解绑，未判定物品不标 NEW",
+                    text=f"{role_prefix}本次 {len(records)} 个 · 账号已解绑，未判定物品不标 NEW",
                     record_ids=json.dumps([record.id for record in records]),
                     new_checked=True,
                 )
@@ -596,7 +614,10 @@ class Store:
             # 主动解除最后绑定后无法再读取背包；保留已判定的 fresh，不猜测剩余物品的 NEW。
             for notice in result.scalars().all():
                 notice.new_checked = True
-                notice.text = f"本次 {len(json.loads(notice.record_ids))} 个 · 账号已解绑，未判定物品不标 NEW"
+                count = len(json.loads(notice.record_ids))
+                existing_head, sep, _ = notice.text.partition("本次 ")
+                head = existing_head if sep else role_prefix
+                notice.text = f"{head}本次 {count} 个 · 账号已解绑，未判定物品不标 NEW"
                 changed.append(notice.id)
             return changed
         return []
