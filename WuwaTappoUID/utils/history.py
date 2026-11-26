@@ -3,16 +3,27 @@
 from dataclasses import dataclass
 from datetime import datetime
 
-from gsuid_core.utils.database.base_models import with_session
-from sqlalchemy import and_, delete, or_
+from gsuid_core.utils.database.base_models import with_read_session, with_session
+from sqlalchemy import and_, delete, func, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
-from .database import ChestRecord, ChestSummary, Notice, SynthesisRecord
+from .database import (
+    Account,
+    AccountLink,
+    Binding,
+    ChestRecord,
+    ChestSummary,
+    ChestTask,
+    LoginSession,
+    Notice,
+    SynthesisRecord,
+)
 from .schema import DataError
 from .statistics import CHINA, read_result
 
 BATCH_SIZE = 100
+INACTIVE_BATCH_SIZE = 20
 
 
 @dataclass(frozen=True)
@@ -139,3 +150,158 @@ class HistoryArchive:
         for summary in daily:
             await session.delete(summary)
         return len(notices) + len(synthesis) + len(daily)
+
+    @classmethod
+    @with_read_session
+    async def stale_paused_task_accounts(cls, session: AsyncSession, inactive_cutoff: float) -> list[str]:
+        result = await session.execute(
+            select(col(ChestTask.account_id))
+            .where(
+                ChestTask.status == "paused",
+                col(ChestTask.paused_at).is_not(None),
+                ChestTask.paused_at <= inactive_cutoff,
+            )
+            .order_by(col(ChestTask.paused_at), col(ChestTask.account_id))
+            .limit(BATCH_SIZE)
+        )
+        return list(result.scalars().all())
+
+    @classmethod
+    @with_session
+    async def expire_stale_paused_task(cls, session: AsyncSession, account_id: str, inactive_cutoff: float) -> bool:
+        task = await session.get(ChestTask, account_id)
+        if task is None or task.status != "paused" or task.paused_at is None or task.paused_at > inactive_cutoff:
+            return False
+        task.status = "expired"
+        task.paused_at = None
+        session.add(task)
+        await session.execute(
+            update(ChestRecord)
+            .where(ChestRecord.account_id == account_id, ChestRecord.state == "success", ChestRecord.notice_id == "")
+            .values(notice_id="legacy")
+            .execution_options(synchronize_session=False)
+        )
+        return True
+
+    @staticmethod
+    def _recent_activity_exists(inactive_cutoff: float):
+        active_task = (
+            select(ChestTask.account_id)
+            .where(
+                ChestTask.account_id == Account.id,
+                or_(
+                    ChestTask.status == "active",
+                    and_(
+                        ChestTask.status == "paused",
+                        func.coalesce(ChestTask.paused_at, ChestTask.expires_at) > inactive_cutoff,
+                    ),
+                    ChestTask.started_at >= inactive_cutoff,
+                ),
+            )
+            .correlate(Account)
+            .exists()
+        )
+        recent_open = (
+            select(ChestRecord.id)
+            .where(ChestRecord.account_id == Account.id, ChestRecord.created_at >= inactive_cutoff)
+            .correlate(Account)
+            .exists()
+        )
+        recent_synthesis = (
+            select(SynthesisRecord.id)
+            .where(SynthesisRecord.account_id == Account.id, SynthesisRecord.created_at >= inactive_cutoff)
+            .correlate(Account)
+            .exists()
+        )
+        active_notice = (
+            select(Notice.id)
+            .where(
+                Notice.account_id == Account.id,
+                or_(Notice.delivery_state == "pending", Notice.created_at >= inactive_cutoff),
+            )
+            .correlate(Account)
+            .exists()
+        )
+        active_login = (
+            select(LoginSession.id)
+            .where(
+                LoginSession.account_id == Account.id,
+                or_(
+                    col(LoginSession.status).in_(["pending", "processing", "verifying"]),
+                    LoginSession.expires_at >= inactive_cutoff,
+                ),
+            )
+            .correlate(Account)
+            .exists()
+        )
+        return or_(active_task, recent_open, recent_synthesis, active_notice, active_login)
+
+    @classmethod
+    @with_read_session
+    async def inactive_account_candidates(cls, session: AsyncSession, inactive_cutoff: float) -> list[str]:
+        result = await session.execute(
+            select(col(Account.id))
+            .where(Account.verified_at < inactive_cutoff, ~cls._recent_activity_exists(inactive_cutoff))
+            .order_by(col(Account.verified_at), col(Account.id))
+            .limit(INACTIVE_BATCH_SIZE)
+        )
+        return list(result.scalars().all())
+
+    @classmethod
+    @with_session
+    async def delete_inactive_account(
+        cls, session: AsyncSession, account_id: str, inactive_cutoff: float
+    ) -> tuple[bool, str]:
+        row = await session.scalar(
+            select(Account).where(
+                Account.id == account_id,
+                Account.verified_at < inactive_cutoff,
+                ~cls._recent_activity_exists(inactive_cutoff),
+            )
+        )
+        if row is None:
+            return False, ""
+        # 将尚未通知的陈旧成功流水转为 legacy，保留给后续归档计入累计统计后再删明细。
+        await session.execute(
+            update(ChestRecord)
+            .where(ChestRecord.account_id == account_id, ChestRecord.state == "success", ChestRecord.notice_id == "")
+            .values(notice_id="legacy")
+            .execution_options(synchronize_session=False)
+        )
+        task = await session.get(ChestTask, account_id)
+        if task is not None:
+            await session.delete(task)
+        await session.execute(
+            delete(LoginSession)
+            .where(LoginSession.account_id == account_id)
+            .execution_options(synchronize_session=False)
+        )
+        links = list(
+            (await session.execute(select(AccountLink).where(AccountLink.account_id == account_id))).scalars().all()
+        )
+        owners = {link.owner_id for link in links}
+        for link in links:
+            await session.delete(link)
+        bindings = list(
+            (await session.execute(select(Binding).where(Binding.account_id == account_id))).scalars().all()
+        )
+        owners.update(binding.id for binding in bindings)
+        await session.flush()
+        for owner_id in owners:
+            binding = await session.get(Binding, owner_id)
+            if binding is None or binding.account_id != account_id:
+                continue
+            replacement = await session.scalar(
+                select(AccountLink.account_id)
+                .where(AccountLink.owner_id == owner_id, AccountLink.account_id != account_id)
+                .order_by(col(AccountLink.account_id))
+                .limit(1)
+            )
+            if replacement is not None:
+                binding.account_id = replacement
+                session.add(binding)
+            else:
+                await session.delete(binding)
+        retired_token = row.token
+        await session.delete(row)
+        return True, retired_token

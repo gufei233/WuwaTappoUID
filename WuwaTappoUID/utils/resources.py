@@ -23,6 +23,7 @@ from .schema import (
     Dictionary,
     Item,
     MaintenanceError,
+    OperationStopped,
     WuwaError,
 )
 from .settings import retry_limit
@@ -121,19 +122,23 @@ class Resources:
             return None
 
     @property
-    def incomplete(self) -> bool:
-        return self.dictionary is None or self.manifest is None or self.catalog is None or self._needs_retry
+    def core_ready(self) -> bool:
+        return self.dictionary is not None and self.manifest is not None and self.catalog is not None
 
-    async def update(self, force: bool = False) -> str:
+    @property
+    def incomplete(self) -> bool:
+        return not self.core_ready or self._needs_retry
+
+    async def update(self, force: bool = False, *, compact_log: bool = False) -> str:
         if self._update is not None and not self._update.done():
             running_force = self._update_force
             result = await asyncio.shield(self._update)
             # 强制请求不能被正在进行的普通更新吞掉，等它结束后再完整执行。
             if force and not running_force:
-                return await self.update(force=True)
+                return await self.update(force=True, compact_log=compact_log)
             return result
         self._update_force = force
-        self._update = asyncio.create_task(self._download(force))
+        self._update = asyncio.create_task(self._download(force, compact_log=compact_log))
         return await asyncio.shield(self._update)
 
     async def close(self) -> None:
@@ -201,15 +206,16 @@ class Resources:
         self.state.headers[url] = CacheHeaders(etag=response.etag, last_modified=response.last_modified)
         self.state.sources[path.name] = url
 
-    async def _download(self, force: bool) -> str:
+    async def _download(self, force: bool, *, compact_log: bool = False) -> str:
         self._needs_retry = True
         problems = []
         messages = []
+        updated = skipped = failed = deferred = 0
         host = self.assets_host
         try:
             activity = parse(Activity, await self.api.request("/api/common/activity-config", "GET"))
             host = activity.assets_host.rstrip("/") or DEFAULT_HOST
-        except MaintenanceError:
+        except (MaintenanceError, OperationStopped):
             raise
         except WuwaError as error:
             problems.append(f"活动配置未更新：{error} 继续使用已有资源站。")
@@ -229,6 +235,8 @@ class Resources:
             await self._commit_json(url, self.path, response)
             self.dictionary = fresh
             messages.append("中文名称未变化。" if response.not_modified else "中文名称资源已更新。")
+        except (MaintenanceError, OperationStopped):
+            raise
         except (WuwaError, OSError, ValidationError) as error:
             problems.append(self._error("中文名称更新", error))
         try:
@@ -247,6 +255,8 @@ class Resources:
             messages.append(
                 f"物品图清单{'未变化' if response.not_modified else '已更新'}（{len(fresh_manifest.images())} 项）。"
             )
+        except (MaintenanceError, OperationStopped):
+            raise
         except (WuwaError, OSError, ValidationError) as error:
             problems.append(self._error("物品图清单更新", error))
         if self.manifest is not None:
@@ -275,7 +285,7 @@ class Resources:
                 await self.disk(self._write_file, self.catalog_path, catalog.model_dump_json().encode())
                 self.catalog = catalog
                 messages.append(f"图鉴目录已同步（{len(items)} 项）。")
-            except MaintenanceError:
+            except (MaintenanceError, OperationStopped):
                 raise
             except (WuwaError, OSError) as error:
                 problems.append(self._error("图鉴目录更新", error))
@@ -304,7 +314,11 @@ class Resources:
         self._needs_retry = bool(problems)
         self.revision += 1
         mode = "强制资源更新" if force else "资源增量更新"
-        return mode + ("未全部完成。" if problems else "完成。") + "\n" + "\n".join(messages + problems)
+        if compact_log and not force and not problems and updated == 0 and failed == 0 and deferred == 0:
+            count = len(self.catalog.items) if self.catalog is not None else 0
+            return f"资源增量检查完成：名称与图鉴目录无变化（{count} 项），本地图片跳过 {skipped} 张。"
+        separator = " " if compact_log else "\n"
+        return mode + ("未全部完成。" if problems else "完成。") + separator + separator.join(messages + problems)
 
     @staticmethod
     def _error(action: str, error: Exception) -> str:
@@ -375,6 +389,8 @@ class Resources:
                     )
                     logger.warning(f"[WuwaTappoUID] {self._error('物品图临时异常已进入冷却', error)}")
                     return "cooldown"
+                except OperationStopped:
+                    raise
                 except (WuwaError, OSError, ValueError) as error:
                     self.state.failed_urls[url] = FailedAsset(
                         reason=str(error), retry_after=time.time() + TEMP_FAILURE_COOLDOWN, permanent=False

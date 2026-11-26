@@ -515,7 +515,7 @@ class Store:
     @with_read_session
     async def operational_statistics(cls, session: AsyncSession) -> dict[str, int | float | None]:
         result: dict[str, int | float | None] = dict.fromkeys(
-            ("active", "manual", "auth", "failure", "route", "pending", "unroutable"), 0
+            ("active", "manual", "auth", "clicks", "failure", "route", "pending", "unroutable"), 0
         )
         result["oldest"] = None
         tasks = await session.execute(
@@ -774,6 +774,14 @@ class Store:
     @with_read_session
     async def account(cls, session: AsyncSession, account_id: str) -> Account | None:
         return await session.get(Account, account_id)
+
+    @classmethod
+    @with_session
+    async def touch_account(cls, session: AsyncSession, account_id: str, now: float) -> None:
+        account = await session.get(Account, account_id)
+        if account is not None and account.verified_at < now:
+            account.verified_at = now
+            session.add(account)
 
     @classmethod
     @with_read_session

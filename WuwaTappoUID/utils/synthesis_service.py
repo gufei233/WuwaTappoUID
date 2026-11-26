@@ -68,7 +68,7 @@ async def _synthesize(
     bag_current = True
     run_id = new_id()
     async with service.heavy_operation(event, "合成", on_started, request_scope=request_scope) as (binding, account):
-        await service.refresh(account)
+        await service._local_or_refresh(account, touch_activity=True)
         items = await service.read_bag(account)
         owned_before = {str(item.asset_id) for item in items if item.quantity > 0}
         highest = {} if options.same_level else highest_tiers(await service.api.atlas())

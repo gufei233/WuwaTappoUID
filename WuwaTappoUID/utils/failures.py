@@ -17,6 +17,7 @@ from .formatting import date_text, mask_cuid
 from .settings import master_alerts_enabled, retry_limit
 
 ALERT_JOB = "WuwaTappoUID:alerts"
+NETWORK_BACKOFF_DELAYS = (60, 180, 300, 900)
 
 
 class Failure(BaseModel):
@@ -43,6 +44,7 @@ class Failures:
         self.path = root / "failure_state.json"
         self.state = FailureState()
         self._failures: dict[str, Failure] = {}
+        self._network_backoffs: dict[str, tuple[int, float, str]] = {}
         self.last_failure: tuple[float, str] | None = None
         self._lock = asyncio.Lock()
         self._send_lock = asyncio.Lock()
@@ -69,6 +71,51 @@ class Failures:
             for key, item in self._failures.items():
                 if key == "notice_loop" or key.startswith(("notice-account:", "notice:")):
                     item.retry_after = 0
+            for key, (attempts, _, account_id) in list(self._network_backoffs.items()):
+                if key == "notice_loop" or key.startswith(("notice-account:", "notice-bag:", "notice:")):
+                    self._network_backoffs[key] = (attempts, 0.0, account_id)
+
+    def wake_upstream_recovery(self) -> None:
+        for key, (attempts, _, account_id) in list(self._network_backoffs.items()):
+            if key.startswith(("notice-bag:", "renew:")):
+                self._network_backoffs[key] = (attempts, 0.0, account_id)
+
+    def network_retry_after(self, key: str) -> float:
+        item = self._network_backoffs.get(key)
+        return item[1] if item is not None else 0.0
+
+    def network_ready(self, key: str) -> bool:
+        return self.network_retry_after(key) <= time.time()
+
+    def network_attempts(self, key: str) -> int:
+        item = self._network_backoffs.get(key)
+        return item[0] if item is not None else 0
+
+    async def record_network_backoff(
+        self, key: str, phase: str, detail: str, account_id: str = "", *, quiet: bool = False
+    ) -> float:
+        async with self._lock:
+            attempts, _, _ = self._network_backoffs.get(key, (0, 0.0, account_id))
+            attempts += 1
+            delay = NETWORK_BACKOFF_DELAYS[min(attempts - 1, len(NETWORK_BACKOFF_DELAYS) - 1)]
+            retry_after = time.time() + delay
+            self._network_backoffs[key] = (attempts, retry_after, account_id)
+            if not quiet:
+                target = f"CUID {mask_cuid(account_id.split(':', 1)[-1])}" if account_id else "插件"
+                if attempts == 1:
+                    logger.warning(f"[WuwaTappoUID] {target} · {phase}网络波动，{delay // 60}分钟后自动重试：{detail}")
+                elif attempts == 3:
+                    logger.warning(
+                        f"[WuwaTappoUID] {target} · {phase}网络仍未恢复（第{attempts}次），后续每15分钟自动重试。"
+                    )
+                else:
+                    logger.debug(f"[WuwaTappoUID] {target} · {phase}网络退避第{attempts}次：{detail}")
+            return retry_after
+
+    def clear_network_backoff(self, key: str) -> None:
+        previous = self._network_backoffs.pop(key, None)
+        if previous is not None and previous[0] >= 2:
+            logger.info(f"[WuwaTappoUID] 后台阶段 {key.split(':', 1)[0]} 网络已恢复。")
 
     def attempts(self, key: str) -> int:
         item = self._failures.get(key)
@@ -145,10 +192,10 @@ class Failures:
                         )
                     )
                     await self._save()
-                    logger.error(f"[WuwaTappoUID] {summary}，已达到告警阈值并提醒主人。{detail}")
+                    logger.error(f"[WuwaTappoUID] {summary}，已达到告警阈值并提醒主人。{detail}", exc_info=False)
                     self.wake_alerts()
                 else:
-                    logger.error(f"[WuwaTappoUID] {summary}，已达到异常阈值；主人告警已关闭。{detail}")
+                    logger.error(f"[WuwaTappoUID] {summary}，已达到异常阈值；主人告警已关闭。{detail}", exc_info=False)
             elif item.attempts == 1:
                 logger.warning(f"[WuwaTappoUID] {summary}。{detail}")
             else:
@@ -156,6 +203,10 @@ class Failures:
             return item.model_copy()
 
     async def success(self, key: str) -> None:
+        self.resolve_sync(key)
+
+    def resolve_sync(self, key: str) -> None:
+        self.clear_network_backoff(key)
         if key in self._failures:
             del self._failures[key]
             logger.info(f"[WuwaTappoUID] 后台阶段 {key.split(':', 1)[0]} 已恢复。")
@@ -163,10 +214,13 @@ class Failures:
     async def reset(self, key: str) -> None:
         """清除某阶段的失败计数，让下一轮重新尝试；不代表该阶段已恢复，所以不记恢复日志。"""
         self._failures.pop(key, None)
+        self._network_backoffs.pop(key, None)
 
     async def reset_account(self, account_id: str) -> None:
         for key in [key for key, value in self._failures.items() if value.account_id == account_id]:
             del self._failures[key]
+        for key in [key for key, value in self._network_backoffs.items() if value[2] == account_id]:
+            del self._network_backoffs[key]
 
     async def flush_alerts(self) -> None:
         async with self._send_lock:
@@ -216,6 +270,8 @@ class Failures:
                         )
                     if alert.attempts < retry_limit():
                         continue
-                    logger.error("[WuwaTappoUID] 主人提醒投递已达到上限，不再自动重发；请查看后台日志。")
+                    logger.error(
+                        "[WuwaTappoUID] 主人提醒投递已达到上限，不再自动重发；请查看后台日志。", exc_info=False
+                    )
                 self.state.alerts.remove(alert)
                 await self._save()

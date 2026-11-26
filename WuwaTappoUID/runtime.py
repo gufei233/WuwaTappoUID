@@ -15,7 +15,7 @@ from gsuid_core.utils.database.write_gate import WriteGateTimeout
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
-from .utils.api import WuwaAPI, with_read_cache
+from .utils.api import WuwaAPI, background_task, with_read_cache
 from .utils.database import Account, AccountLink, Binding, Store, ensure_database_schema
 from .utils.failures import ALERT_JOB
 from .utils.lifecycle import RuntimeOwner
@@ -27,6 +27,7 @@ from .utils.schema import (
     DatabaseSchemaError,
     DataError,
     MaintenanceError,
+    OperationStopped,
     SessionImport,
     UserInfo,
     WuwaError,
@@ -147,7 +148,7 @@ async def initialize() -> None:
             await service.disable_database(error)
         except (WuwaError, OSError, DatabaseWriteTimeout, WriteGateTimeout) as error:
             detail = service.error_detail(error)
-            logger.error(f"[WuwaTappoUID] 登录态导入失败，文件已保留，已有账号与任务继续运行：{detail}")
+            logger.error(f"[WuwaTappoUID] 登录态导入失败，文件已保留，已有账号与任务继续运行：{detail}", exc_info=False)
             await service.failures.fail("import", "登录态导入", detail, limit=1)
 
 
@@ -161,9 +162,14 @@ def schedule_resource_retry() -> None:
             if job is not None:
                 job.remove()
         return
-    run_at = max(time.time() + 1, retry_at, service.failures.retry_after("resources"))
+    run_at = max(
+        time.time() + 1,
+        retry_at,
+        service.failures.retry_after("resources"),
+        service.failures.network_retry_after("resources"),
+    )
     scheduler.add_job(
-        owner.entry(wt_update_resources, cancellable=True),
+        owner.background_entry(wt_update_resources, cancellable=True),
         "date",
         run_date=datetime.fromtimestamp(run_at, timezone.utc),
         kwargs={"cooldown_retry": True},
@@ -174,6 +180,7 @@ def schedule_resource_retry() -> None:
     )
 
 
+@background_task
 async def wt_update_resources(*, cooldown_retry: bool = False) -> None:
     # 连续异常计数仅在本次运行中使用，待发送告警单独落盘。
     allow_blocked = cooldown_retry
@@ -185,13 +192,22 @@ async def wt_update_resources(*, cooldown_retry: bool = False) -> None:
                 allow_blocked = False
             else:
                 allow_blocked = False
-                delay = max(0, service.failures.retry_after("resources") - time.time())
+                delay = max(
+                    0,
+                    max(
+                        service.failures.retry_after("resources"),
+                        service.failures.network_retry_after("resources"),
+                    )
+                    - time.time(),
+                )
                 if delay:
                     await asyncio.sleep(delay)
             if service.closing:
                 return
             try:
-                result = await resources.update()
+                result = await resources.update(compact_log=True)
+            except OperationStopped:
+                return
             except MaintenanceError:
                 if service.failures.blocked("resources"):
                     allow_blocked = True
@@ -206,7 +222,10 @@ async def wt_update_resources(*, cooldown_retry: bool = False) -> None:
                 if not resources.incomplete:
                     await service.failures.success("resources")
                     return
-                await service.failures.fail("resources", "资源更新", result, blocked_delay=900)
+                if resources.core_ready:
+                    await service.failures.record_network_backoff("resources", "资源更新", result, quiet=True)
+                else:
+                    await service.failures.fail("resources", "资源更新", result, blocked_delay=900)
             if service.closing:
                 return
     finally:
@@ -215,7 +234,7 @@ async def wt_update_resources(*, cooldown_retry: bool = False) -> None:
 
 async def start_jobs() -> None:
     scheduler.add_job(
-        owner.entry(service.failures.flush_alerts),
+        owner.background_entry(service.failures.flush_alerts),
         "interval",
         seconds=60,
         id=ALERT_JOB,
@@ -225,7 +244,7 @@ async def start_jobs() -> None:
         coalesce=True,
     )
     if not service.database_ready:
-        logger.error("[WuwaTappoUID] 初始化未完成，不恢复宝箱任务；请检查首次启动异常。")
+        logger.error("[WuwaTappoUID] 初始化未完成，不恢复宝箱任务；请检查首次启动异常。", exc_info=False)
         return
     register_status_panel(service)
     jobs = (
@@ -235,7 +254,7 @@ async def start_jobs() -> None:
     )
     for job_id, operation, seconds, name in jobs:
         scheduler.add_job(
-            owner.entry(operation),
+            owner.background_entry(operation),
             "interval",
             seconds=seconds,
             id=job_id,
@@ -245,7 +264,7 @@ async def start_jobs() -> None:
             coalesce=True,
         )
     scheduler.add_job(
-        owner.entry(wt_update_resources, cancellable=True),
+        owner.background_entry(wt_update_resources, cancellable=True),
         "date",
         id=RESOURCE_JOB,
         name="WuwaTappo 名称与图库增量更新",

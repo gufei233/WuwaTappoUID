@@ -171,7 +171,7 @@ class RuntimeOwner:
             if error is not None:
                 # 只输出源码位置，不格式化异常输入或捕获的局部凭据。
                 frames = "".join(traceback.format_tb(error.__traceback__))
-                logger.error(f"[WuwaTappoUID] 后台任务异常：{type(error).__name__}\n{frames}")
+                logger.error(f"[WuwaTappoUID] 后台任务异常：{type(error).__name__}\n{frames}", exc_info=False)
 
         task.add_done_callback(report)
         return task
@@ -180,6 +180,22 @@ class RuntimeOwner:
         @wraps(operation)
         async def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
             return await self.run(operation, *args, cancellable=cancellable, **kwargs)
+
+        return wrapped
+
+    def background_entry(
+        self, operation: Callable[P, Awaitable[None]], *, cancellable: bool = False
+    ) -> Callable[P, Awaitable[None]]:
+        @wraps(operation)
+        async def wrapped(*args: P.args, **kwargs: P.kwargs) -> None:
+            if not self.active:
+                return
+            try:
+                await self.run(operation, *args, cancellable=cancellable, **kwargs)
+            except WuwaError:
+                if not self.active:
+                    return
+                raise
 
         return wrapped
 

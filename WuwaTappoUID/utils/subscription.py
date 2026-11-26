@@ -10,6 +10,7 @@ from .schema import WuwaError
 DEFAULT_THRESHOLD = 10
 MIN_THRESHOLD = 1
 MAX_THRESHOLD = 50
+UNSUBSCRIBED_MAX_BATCH = 100
 USAGE = "用法：wt订阅 [1~50] [角色名...]，参数顺序不限；不带参数默认全部角色每满10次推送。"
 _NUMBER_PREFIX = re.compile(r"^([+-]?[0-9]+)([^\d\s+-].*)$")
 _NUMBER_SUFFIX = re.compile(r"^([^\d\s+-].*?)([0-9]+)$")

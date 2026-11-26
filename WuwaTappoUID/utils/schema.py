@@ -21,6 +21,8 @@ RENEW_WINDOW = 60 * 60
 AUTO_CLICKS = 10_000
 CHEST_CLICK_COST = 1_000
 CHEST_COOLDOWN = 30 * 60
+UPSTREAM_ALERT_SECONDS = 30 * 60
+INACTIVE_RETENTION_DAYS = 30
 SIDE_NAMES = {"left": "左", "right": "右"}
 Side = Literal["left", "right"]
 
@@ -82,6 +84,13 @@ class NetworkError(WuwaError):
     def __init__(self, message: str, details: str = ""):
         super().__init__(message)
         self.details = details or message
+
+
+class UpstreamUnavailableError(NetworkError):
+    """上游连续无响应进入短暂后台退避冷却，跳过本轮后台请求。"""
+
+    def __init__(self, details: str = ""):
+        super().__init__("库洛桌宠接口暂不可用，请稍后再试。", details or "官方接口处于退避冷却期")
 
 
 class MaintenanceError(WuwaError):

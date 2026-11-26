@@ -23,6 +23,7 @@ from .schema import (
     CODE_TOKEN_INVALID,
     ORIGIN,
     UA,
+    UPSTREAM_ALERT_SECONDS,
     ApiError,
     DataError,
     Envelope,
@@ -38,6 +39,7 @@ from .schema import (
     SdkLogin,
     Side,
     SynthesisResult,
+    UpstreamUnavailableError,
     UserInfo,
     token_expiry,
 )
@@ -47,11 +49,29 @@ R = TypeVar("R")
 P = ParamSpec("P")
 JSON = TypeAdapter(JsonValue)
 ITEMS = TypeAdapter(list[Item])
-RETRY_DELAYS = (1, 3, 5)
-RESOURCE_TIMEOUT = aiohttp.ClientTimeout(total=25, connect=8, sock_read=12)
+FOREGROUND_RETRY_DELAYS = (1, 2)
+BACKGROUND_RETRY_DELAYS = (1,)
+API_TIMEOUT = aiohttp.ClientTimeout(total=12, connect=5, sock_read=8)
+RESOURCE_TIMEOUT = aiohttp.ClientTimeout(total=20, connect=6, sock_read=10)
+UPSTREAM_TRIP_THRESHOLD = 3
+UPSTREAM_COOLDOWN_STEPS = (60, 180, 300)
+EXPECTED_API_CODES = frozenset({10014, 70004, 70005, 70006, 80013, 80022})
 CLICK_INTERVAL = 30
 CLICK_RATE_RETRIES = 3
 _READ_VERSIONS = count(1)
+_background_scope: ContextVar[bool] = ContextVar("wt_background", default=False)
+
+
+def background_task(operation: Callable[P, Awaitable[R]]) -> Callable[P, Awaitable[R]]:
+    @wraps(operation)
+    async def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
+        token = _background_scope.set(True)
+        try:
+            return await operation(*args, **kwargs)
+        finally:
+            _background_scope.reset(token)
+
+    return wrapped
 
 
 @dataclass
@@ -104,17 +124,29 @@ def network_details(path: str, error: Exception, status: int | None = None, requ
     return "，".join(parts)
 
 
-async def retry_network(operation: Callable[[], Awaitable[R]], label: str) -> R:
-    for attempt in range(len(RETRY_DELAYS) + 1):
+async def retry_network(
+    operation: Callable[[], Awaitable[R]], label: str, *, delays: tuple[int, ...] | None = None
+) -> R:
+    steps = (
+        delays
+        if delays is not None
+        else (BACKGROUND_RETRY_DELAYS if _background_scope.get() else FOREGROUND_RETRY_DELAYS)
+    )
+    for attempt in range(len(steps) + 1):
         try:
             return await operation()
+        except UpstreamUnavailableError:
+            raise
         except NetworkError as error:
-            if attempt == len(RETRY_DELAYS):
-                logger.warning(f"[WuwaTappoUID] {label}已重试3次仍未完成：{error.details}。")
-                raise NetworkError(f"{error}（已重试 3 次）", error.details) from None
-            delay = RETRY_DELAYS[attempt]
+            if attempt == len(steps):
+                if not _background_scope.get():
+                    logger.warning(f"[WuwaTappoUID] {label}已重试{len(steps)}次仍未完成：{error.details}。")
+                else:
+                    logger.debug(f"[WuwaTappoUID] {label}后台重试{len(steps)}次未完成：{error.details}。")
+                raise NetworkError(str(error), error.details) from None
+            delay = steps[attempt]
             if attempt == 0:
-                logger.warning(f"[WuwaTappoUID] {label}首次网络失败，将按1/3/5秒重试：{error.details}。")
+                logger.debug(f"[WuwaTappoUID] {label}首次网络波动，{delay}秒后重试：{error.details}。")
             await asyncio.sleep(delay)
     raise RuntimeError("网络重试没有产生结果")
 
@@ -150,9 +182,59 @@ class WuwaAPI:
         self._token_users: dict[str, int] = {}
         self._retired_tokens: set[str] = set()
         self.stopping = False
+        self._closed = False
         self.maintenance = False
         self._maintenance_probe_after = 0.0
         self._maintenance_lock = asyncio.Lock()
+        self._upstream_failures = 0
+        self._upstream_down_since = 0.0
+        self._upstream_cooldown_until = 0.0
+        self._upstream_alerted = False
+        self.on_upstream_recovered: Callable[[], None] | None = None
+        self.on_upstream_prolonged_outage: Callable[[float, str], Awaitable[None]] | None = None
+
+    def _check_upstream_window(self) -> None:
+        if not _background_scope.get() or self._upstream_failures < UPSTREAM_TRIP_THRESHOLD:
+            return
+        now_mono = time.monotonic()
+        if now_mono < self._upstream_cooldown_until:
+            raise UpstreamUnavailableError()
+        # 冷却到期仅放行单次后台探测，其余并发后台任务继续快速跳过，避免多账号雪崩撞超时。
+        self._upstream_cooldown_until = now_mono + 20
+
+    def _record_upstream_success(self) -> None:
+        if self._upstream_failures >= UPSTREAM_TRIP_THRESHOLD and self._upstream_down_since > 0:
+            elapsed = max(1, round(time.time() - self._upstream_down_since))
+            mins, secs = divmod(elapsed, 60)
+            span = f"{mins}分{secs:02d}秒" if mins else f"{secs}秒"
+            logger.info(f"[WuwaTappoUID] 官方接口连接已恢复（持续 {span}）。")
+        was_tripped = self._upstream_failures >= UPSTREAM_TRIP_THRESHOLD
+        self._upstream_failures = 0
+        self._upstream_down_since = 0.0
+        self._upstream_cooldown_until = 0.0
+        self._upstream_alerted = False
+        if was_tripped and self.on_upstream_recovered is not None:
+            self.on_upstream_recovered()
+
+    async def _record_upstream_failure(self, detail: str) -> None:
+        now = time.time()
+        now_mono = time.monotonic()
+        if self._upstream_failures == 0:
+            self._upstream_down_since = now
+        self._upstream_failures += 1
+        if self._upstream_failures >= UPSTREAM_TRIP_THRESHOLD:
+            idx = min(self._upstream_failures - UPSTREAM_TRIP_THRESHOLD, len(UPSTREAM_COOLDOWN_STEPS) - 1)
+            self._upstream_cooldown_until = now_mono + UPSTREAM_COOLDOWN_STEPS[idx]
+            if self._upstream_failures == UPSTREAM_TRIP_THRESHOLD:
+                logger.warning(f"[WuwaTappoUID] 官方接口连续无响应，后台任务进入退避冷却并自动探测恢复：{detail}")
+            if (
+                not self._upstream_alerted
+                and self._upstream_down_since > 0
+                and now - self._upstream_down_since >= UPSTREAM_ALERT_SECONDS
+            ):
+                self._upstream_alerted = True
+                if self.on_upstream_prolonged_outage is not None:
+                    await self.on_upstream_prolonged_outage(now - self._upstream_down_since, detail)
 
     def _maintenance_error(self, path: str, request_id: str = "") -> MaintenanceError:
         if not self.maintenance:
@@ -249,15 +331,20 @@ class WuwaAPI:
             self._collect_token(key)
 
     async def start(self) -> None:
+        self.stopping = False
+        self._closed = False
         self.session = aiohttp.ClientSession(
             headers={"Accept": "application/json", "User-Agent": UA, "Origin": ORIGIN, "Referer": ORIGIN + "/"},
-            timeout=aiohttp.ClientTimeout(total=25),
+            timeout=API_TIMEOUT,
             cookie_jar=aiohttp.DummyCookieJar(),
         )
 
     async def close(self) -> None:
-        if self.session is not None:
-            await self.session.close()
+        self._closed = True
+        session = self.session
+        self.session = None
+        if session is not None and not session.closed:
+            await session.close()
         self._atlas = None
         self._atlas_until = 0
         self._requests.clear()
@@ -266,6 +353,8 @@ class WuwaAPI:
         self._retired_tokens.clear()
 
     def client(self) -> aiohttp.ClientSession:
+        if self.stopping or self._closed or (self.session is not None and self.session.closed):
+            raise OperationStopped
         if self.session is None:
             raise RuntimeError("WuwaTappo 网络客户端尚未初始化")
         return self.session
@@ -286,15 +375,20 @@ class WuwaAPI:
             return await retry_network(request, "接口请求")
         try:
             return await request()
+        except UpstreamUnavailableError:
+            raise
         except NetworkError as error:
             logger.warning(f"[WuwaTappoUID] 本次接口请求结果未确认：{error.details}。")
             raise
 
     async def _fetch_once(self, url: str, method: str, payload: object, token: str, *, write: bool = False) -> Envelope:
+        is_base = url.startswith(BASE)
+        if self.stopping:
+            raise OperationStopped
         if url != BASE + "/api/common/activity-config":
             await self.ensure_available()
-        if write and self.stopping:
-            raise OperationStopped
+            if is_base:
+                self._check_upstream_window()
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         path = url.removeprefix(BASE).split("?", 1)[0]
         request_id = ""
@@ -310,25 +404,31 @@ class WuwaAPI:
                         envelope = Envelope.model_validate_json(await response.text())
                     except ValidationError:
                         if response.status in (401, 403):
+                            if is_base:
+                                self._record_upstream_success()
                             raise ApiError(
                                 None, http_status=response.status, path=path, request_id=request_id
                             ) from None
                         if response.status >= 500 or response.status in (408, 429):
-                            raise NetworkError(
-                                f"服务端暂不可用（HTTP {response.status}）。",
-                                f"接口 {path}，HTTP {status}，请求ID {request_id or '未提供'}，无有效业务响应",
-                            ) from None
+                            detail = f"接口 {path}，HTTP {status}，请求ID {request_id or '未提供'}，无有效业务响应"
+                            if is_base:
+                                await self._record_upstream_failure(detail)
+                            raise NetworkError(f"库洛桌宠接口暂不可用（HTTP {response.status}）。", detail) from None
+                        if is_base:
+                            self._record_upstream_success()
                         raise DataError(f"接口 {path} 未返回有效业务响应（HTTP {response.status}）。") from None
                     request_id = envelope.request_id or request_id
+                    if response.status not in (408, 429) and response.status < 500 and is_base:
+                        self._record_upstream_success()
                     if envelope.code not in CODE_OK:
                         raise ApiError(envelope.code, http_status=response.status, path=path, request_id=request_id)
                     if response.status in (401, 403):
                         raise ApiError(None, http_status=response.status, path=path, request_id=request_id)
                     if response.status >= 500 or response.status in (408, 429):
-                        raise NetworkError(
-                            f"服务端暂不可用（HTTP {response.status}），稍后再查询。",
-                            f"接口 {path}，HTTP {status}，业务码 {envelope.code}，请求ID {request_id or '未提供'}",
-                        )
+                        detail = f"接口 {path}，HTTP {status}，业务码 {envelope.code}，请求ID {request_id or '未提供'}"
+                        if is_base:
+                            await self._record_upstream_failure(detail)
+                        raise NetworkError(f"库洛桌宠接口暂不可用（HTTP {response.status}），请稍后再试。", detail)
                     if response.status >= 400:
                         raise DataError(f"请求被拒绝（HTTP {response.status}），请管理员检查接口。")
                     if url == BASE + "/api/common/activity-config" and method == "GET":
@@ -337,9 +437,10 @@ class WuwaAPI:
                         self.maintenance = False
                     return envelope
             except (aiohttp.ClientError, TimeoutError) as error:
-                raise NetworkError(
-                    "网络请求失败或超时，暂时无法确认服务端结果。", network_details(path, error, status, request_id)
-                ) from None
+                detail = network_details(path, error, status, request_id)
+                if is_base:
+                    await self._record_upstream_failure(detail)
+                raise NetworkError("库洛桌宠接口响应超时，请稍后再试。", detail) from None
 
     async def download(self, url: str, limit: int = 4_000_000, *, etag: str = "", last_modified: str = "") -> Download:
         async def request() -> Download:
@@ -391,7 +492,10 @@ class WuwaAPI:
         except ApiError as error:
             if token and error.is_auth:
                 self.invalidate(token)
-            logger.warning(f"[WuwaTappoUID] 接口拒绝请求：{error.details}。")
+            if error.is_auth or error.code in EXPECTED_API_CODES:
+                logger.debug(f"[WuwaTappoUID] 接口返回预期业务码：{error.details}。")
+            else:
+                logger.warning(f"[WuwaTappoUID] 接口拒绝请求：{error.details}。")
             raise
         return response.payload()
 
@@ -455,16 +559,16 @@ class WuwaAPI:
             cache.users[key] = info
         return info
 
-    async def bags(self, token: str, *, fresh: bool = False) -> list[Item]:
+    async def bags(self, token: str, *, fresh: bool = False, retry: bool = True) -> list[Item]:
         async with self.token_use(token):
-            return await self._bags(token, fresh=fresh)
+            return await self._bags(token, fresh=fresh, retry=retry)
 
-    async def _bags(self, token: str, *, fresh: bool) -> list[Item]:
+    async def _bags(self, token: str, *, fresh: bool, retry: bool) -> list[Item]:
         cache = _read_cache.get()
         cache_key = self._read_key(token)
         if not fresh and cache is not None and cache.active and cache_key in cache.bags:
             return cache.bags[cache_key]
-        data = await self.request("/api/frontend/bags/list", payload={}, token=token)
+        data = await self.request("/api/frontend/bags/list", payload={}, token=token, retry=retry)
         if isinstance(data, dict):
             for field_name in ("list", "items", "appearances"):
                 if field_name in data and isinstance(data[field_name], list):
@@ -512,24 +616,34 @@ class WuwaAPI:
             ),
         )
 
-    async def set_clicks(self, token: str, total: int, expires_at: float | None = None) -> int:
+    async def set_clicks(
+        self, token: str, total: int, expires_at: float | None = None, *, room: str = ""
+    ) -> tuple[int, UserInfo | None]:
         async with self.token_use(token):
-            return await self._set_clicks(token, total, expires_at)
+            return await self._set_clicks(token, total, expires_at, room=room)
 
-    async def _set_clicks(self, token: str, total: int, expires_at: float | None) -> int:
+    async def _set_clicks(
+        self, token: str, total: int, expires_at: float | None, *, room: str = ""
+    ) -> tuple[int, UserInfo | None]:
         """重连时仍提交同一个目标累计值；回读已达到目标就不再发送。"""
         await self.ensure_available()
+        self._check_upstream_window()
         key = self._read_key(token)[0]
+        synced: UserInfo | None = None
+        if room and key not in self._socket_rooms:
+            self._socket_rooms[key] = room
         if key not in self._socket_rooms:
-            info = await self.me(token)
-            self._socket_rooms[key] = str(info.room_no or info.id)
+            synced = await self.me(token)
+            self._socket_rooms[key] = str(synced.room_no or synced.id)
         attempted = False
         rate_retries = 0
 
         async def submit() -> int:
-            nonlocal attempted, rate_retries
-            if attempted and (await self.me(token, fresh=True)).total_click_count >= total:
-                return 0
+            nonlocal attempted, rate_retries, synced
+            if attempted:
+                synced = await self.me(token, fresh=True)
+                if synced.total_click_count >= total:
+                    return 0
             if expires_at is not None and time.time() >= expires_at:
                 raise Expired
             attempted = True
@@ -548,7 +662,8 @@ class WuwaAPI:
                         f"[WuwaTappoUID] 增加次数返回80013，等待30秒后重试（{rate_retries}/{CLICK_RATE_RETRIES}）。"
                     )
 
-        return await retry_network(submit, "点击连接")
+        code = await retry_network(submit, "点击连接")
+        return code, synced
 
     async def _set_clicks_once(self, token: str, total: int, expires_at: float | None) -> int:
         await self.ensure_available()
@@ -567,6 +682,7 @@ class WuwaAPI:
                     },
                     origin=ORIGIN,
                 ) as ws:
+                    self._record_upstream_success()
                     sent_connect = sent_clicks = False
                     async for frame in ws:
                         if frame.type == aiohttp.WSMsgType.ERROR:
@@ -590,8 +706,9 @@ class WuwaAPI:
                             event = JSON.validate_json(message[2:])
                             if isinstance(event, list) and len(event) >= 2 and event[0] == "fd":
                                 body = event[1]
-                                if isinstance(body, dict) and "c" in body and isinstance(body["c"], int):
-                                    raise ApiError(body["c"], path="/socket.io:fd")
+                                fd_code = body.get("c") if isinstance(body, dict) else None
+                                if isinstance(fd_code, int):
+                                    raise ApiError(fd_code, path="/socket.io:fd")
                         elif message.startswith("43") and sent_clicks:
                             # 部分服务端在 43 后携带 ACK id，正文从 [ 或 { 开始。
                             starts = [i for i in (message.find("["), message.find("{")) if i >= 0]
@@ -614,17 +731,17 @@ class WuwaAPI:
             if error.status == 601:
                 raise self._maintenance_error("/socket.io:connect", request_id) from None
             if error.status in (401, 403):
+                self._record_upstream_success()
                 raise ApiError(
                     None, http_status=error.status, path="/socket.io:connect", request_id=request_id
                 ) from None
-            raise NetworkError(
-                f"点击连接握手失败（HTTP {error.status}），需回读实际点击数。",
-                network_details("/socket.io:connect", error, error.status, request_id),
-            ) from None
+            detail = network_details("/socket.io:connect", error, error.status, request_id)
+            await self._record_upstream_failure(detail)
+            raise NetworkError(f"点击连接握手失败（HTTP {error.status}），需回读实际点击数。", detail) from None
         except (aiohttp.ClientError, TimeoutError) as error:
-            raise NetworkError(
-                "点击提交失败或超时，需重新查询实际点击数。", network_details("/socket.io:cr", error)
-            ) from None
+            detail = network_details("/socket.io:cr", error)
+            await self._record_upstream_failure(detail)
+            raise NetworkError("点击提交失败或超时，需重新查询实际点击数。", detail) from None
         except ValidationError:
             raise DataError("点击确认帧不是有效 JSON。") from None
         raise NetworkError("点击连接已关闭，未收到服务端确认。")

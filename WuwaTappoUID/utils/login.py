@@ -26,7 +26,17 @@ from .formatting import mask_cuid
 from .login_card import render_login
 from .login_store import LoginStore, PendingCredential
 from .render_cache import render_in_thread
-from .schema import CN_SERVER_ID, ApiError, DataError, LoginData, SdkLogin, UserInfo, WuwaError, token_expiry
+from .schema import (
+    CN_SERVER_ID,
+    ApiError,
+    DataError,
+    LoginData,
+    OperationStopped,
+    SdkLogin,
+    UserInfo,
+    WuwaError,
+    token_expiry,
+)
 from .service import Service, account_id, identity
 from .settings import retry_limit, settings
 
@@ -137,13 +147,18 @@ class LoginManager:
                         if wake.is_set():
                             continue
                         return
+                except OperationStopped:
+                    return
                 except SQLAlchemyError as error:
                     await self.service.disable_database(error)
                     return
                 except Exception as error:
                     if self.service.failures.attempts("login-worker:" + key) == 0:
                         frames = "".join(traceback.format_tb(error.__traceback__))
-                        logger.error(f"[WuwaTappoUID] 登录工作 {key[:8]} 异常：{type(error).__name__}\n{frames}")
+                        logger.error(
+                            f"[WuwaTappoUID] 登录工作 {key[:8]} 异常：{type(error).__name__}\n{frames}",
+                            exc_info=False,
+                        )
                     checkpoint = self._checkpoints.get(key)
                     failure = await self.service.failures.fail(
                         "login-worker:" + key,
@@ -486,6 +501,8 @@ class LoginManager:
             except SQLAlchemyError as error:
                 await self.service.disable_database(error)
                 raise WuwaError(self.service.database_error) from None
+            except OperationStopped:
+                raise
             except WuwaError as error:
                 existing = self._checkpoints.get(key)
                 if existing is not None:
@@ -582,6 +599,8 @@ class LoginManager:
                         or str(info.server_id) not in ("0", CN_SERVER_ID)
                     ):
                         raise DataError("登录结果的账号或区服不一致，本次未建立绑定。")
+                except OperationStopped:
+                    raise
                 except WuwaError as error:
                     checkpoint.outcome_status = (
                         "failed" if isinstance(error, ApiError) and error.is_auth else "verifying"
@@ -629,7 +648,7 @@ class LoginManager:
                 except (DatabaseWriteTimeout, WriteGateTimeout, SQLAlchemyError, WuwaError) as error:
                     note = (
                         "登录成功，但任务尚未恢复："
-                        + self.service.error_detail(error)
+                        + self.service.user_reason(error)
                         + command_hint("；可稍后用 wt恢复。")
                     )
                 if checkpoint.expiry_error:

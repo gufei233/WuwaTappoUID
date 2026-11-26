@@ -50,7 +50,8 @@ def measure(stage: str, *, label: str = "", slow: float = 5, debug: bool = False
         summary = f"[WuwaTappoUID] 阶段 {stage}{' · ' + label if label else ''} 耗时 {seconds:.2f}s"
         if error:
             summary += f"，异常 {error}"
-        if seconds >= slow:
+        # HTTP 异常由接口层与故障退避层汇总输出完整上下文，避免同一笔超时重复打印多条慢阶段警告。
+        if seconds >= slow and not (error and stage in ("http", "login-http")):
             logger.warning(summary)
         elif debug:
             logger.debug(summary)

@@ -21,7 +21,7 @@ from pydantic import BaseModel, JsonValue, ValidationError
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
 from . import notifications, synthesis_service
-from .api import WuwaAPI, with_read_cache
+from .api import WuwaAPI, background_task, with_read_cache
 from .backpack import BagFilter
 from .cards import Cards, ResultContext
 from .command_text import command_hint, command_prefix
@@ -40,6 +40,7 @@ from .schema import (
     CHEST_COOLDOWN,
     CN_SERVER_ID,
     CODE_OK,
+    INACTIVE_RETENTION_DAYS,
     NET_SERVER_IDS,
     RENEW_WINDOW,
     SIDE_NAMES,
@@ -61,6 +62,7 @@ from .schema import (
     OperationStopped,
     SdkLogin,
     Side,
+    UpstreamUnavailableError,
     UserInfo,
     WuwaError,
     token_expiry,
@@ -69,6 +71,7 @@ from .settings import chest_task_hours, max_click_increment, record_retention_da
 from .statistics import CHINA, ChestStatistics, StatisticsPeriod
 from .subscription import (
     DEFAULT_THRESHOLD,
+    UNSUBSCRIBED_MAX_BATCH,
     SubscriptionOptions,
     effective_threshold,
     parse_role_ids,
@@ -178,6 +181,23 @@ class Service:
         self.closing = False
         self.database_ready = False
         self.database_error = "插件尚未完成数据库初始化，请稍后重试。"
+        self.api.on_upstream_recovered = self._on_upstream_recovered
+        self.api.on_upstream_prolonged_outage = self._on_upstream_prolonged_outage
+
+    def _on_upstream_recovered(self) -> None:
+        self.failures.wake_upstream_recovery()
+        self.failures.resolve_sync("upstream")
+        self.wake_notices(1)
+
+    async def _on_upstream_prolonged_outage(self, seconds: float, detail: str) -> None:
+        mins = max(1, round(seconds / 60))
+        await self.failures.fail(
+            "upstream",
+            "官方接口连接",
+            f"已持续无响应约 {mins} 分钟（{detail}）；自动开箱与待发结果图已自动退避，恢复后无缝继续。",
+            limit=1,
+            blocked_delay=1800,
+        )
 
     def require_database(self) -> None:
         if not self.database_ready:
@@ -209,7 +229,7 @@ class Service:
                 try:
                     await Store.cleanup_subscriptions([sub.id for sub in subscriptions])
                 except (SQLAlchemyError, DatabaseWriteTimeout, WriteGateTimeout):
-                    logger.error("[WuwaTappoUID] 新建订阅回收失败，后台将重新检查孤立路由。")
+                    logger.error("[WuwaTappoUID] 新建订阅回收失败，后台将重新检查孤立路由。", exc_info=False)
                 raise
 
     async def cleanup_subscriptions(self) -> None:
@@ -254,7 +274,7 @@ class Service:
             if isinstance(error, DatabaseSchemaError)
             else type(error).__name__
         )
-        logger.error(f"[WuwaTappoUID] {message} {type(error).__name__}：{detail}")
+        logger.error(f"[WuwaTappoUID] {message} {type(error).__name__}：{detail}", exc_info=False)
         await self.failures.fail("database", "数据库故障", detail, limit=1)
 
     @staticmethod
@@ -263,25 +283,36 @@ class Service:
             return error.details
         return str(error) if isinstance(error, WuwaError) else type(error).__name__
 
+    @staticmethod
+    def user_reason(error: Exception) -> str:
+        if isinstance(error, NetworkError):
+            return "库洛桌宠接口响应超时，请稍后再试。"
+        if isinstance(error, WuwaError):
+            return str(error)
+        return "内部处理异常"
+
     async def task_failure(self, task: ChestTask, error: Exception) -> None:
         failure = await self.failures.fail(
             "check:" + task.account_id,
-            "后台开箱检查",
+            "自动开箱",
             self.error_detail(error),
             task.account_id,
         )
         if failure.blocked:
             task.status = "paused"
             task.pause_reason = "failure"
+            if task.paused_at is None:
+                task.paused_at = time.time()
             task.next_check = task.expires_at
+            self.unschedule(task.account_id)
             await Store.save(
                 task,
                 Notice(
                     subscription_id=task.subscription_id,
                     account_id=task.account_id,
                     text=(
-                        f"后台任务持续异常（{failure.attempts}次），已暂停并提醒主人检查。\n"
-                        f"{self.error_detail(error)}\n问题处理后可用 {command_prefix()}恢复 继续任务。"
+                        f"自动开箱连续异常，已暂停（剩余时长已冻结）：{self.user_reason(error)}\n"
+                        f"可发送 {command_prefix()}恢复 重试。"
                     ),
                 ),
             )
@@ -435,30 +466,56 @@ class Service:
         summary = account_text(info, account.domestic)
         return ["账号数据已取得，图片暂不可用。\n" + summary + "\n" + task_text(task)]
 
-    async def refresh(self, account: Account, *, fresh: bool = False, force_remote: bool = False) -> UserInfo:
-        # 调用方进入账号锁前可能已读取绑定，锁内以数据库中最新 token 和本地快照为准。
-        saved = await Store.account(account.id)
-        if saved is not None:
-            account.token = saved.token
-            account.subscribed = saved.subscribed
-            account.subscribe_threshold = saved.subscribe_threshold
-            account.subscribe_roles = saved.subscribe_roles
-            account.subscribe_role_names = saved.subscribe_role_names
-            account.token_expires_at = saved.token_expires_at
-            account.token_renew_after = saved.token_renew_after
-            account.token_state = saved.token_state
-            account.sdk_token = saved.sdk_token
-            account.sdk_openid = saved.sdk_openid
-            account.sdk_username = saved.sdk_username
-            account.sdk_expires_at = saved.sdk_expires_at
-            account.sdk_owner_id = saved.sdk_owner_id
-            account.info = saved.info
-            account.bag_snapshot = saved.bag_snapshot
-            account.verified_at = saved.verified_at
+    @staticmethod
+    def _apply_saved_account(account: Account, saved: Account) -> None:
+        account.token = saved.token
+        account.subscribed = saved.subscribed
+        account.subscribe_threshold = saved.subscribe_threshold
+        account.subscribe_roles = saved.subscribe_roles
+        account.subscribe_role_names = saved.subscribe_role_names
+        account.token_expires_at = saved.token_expires_at
+        account.token_renew_after = saved.token_renew_after
+        account.token_state = saved.token_state
+        account.sdk_token = saved.sdk_token
+        account.sdk_openid = saved.sdk_openid
+        account.sdk_username = saved.sdk_username
+        account.sdk_expires_at = saved.sdk_expires_at
+        account.sdk_owner_id = saved.sdk_owner_id
+        account.info = saved.info
+        account.bag_snapshot = saved.bag_snapshot
+        account.verified_at = saved.verified_at
+
+    @staticmethod
+    def _ensure_token_usable(account: Account) -> None:
         if account.token_state == "expired":
             raise AuthenticationError(command_hint(TOKEN_EXPIRED_MESSAGE))
         if account.token_state == "recovering":
             raise AuthenticationError(command_hint("新登录凭据已保存，尚待验证；请发送 wt恢复 继续验证。"))
+
+    async def _local_or_refresh(self, account: Account, *, touch_activity: bool = False) -> UserInfo:
+        saved = await Store.account(account.id)
+        if saved is not None:
+            self._apply_saved_account(account, saved)
+        self._ensure_token_usable(account)
+        if account.info:
+            try:
+                info = UserInfo.model_validate_json(account.info)
+            except ValidationError:
+                info = None
+            else:
+                now = time.time()
+                if touch_activity and now - account.verified_at > 86400:
+                    account.verified_at = now
+                    await Store.touch_account(account.id, now)
+                return info
+        return await self.refresh(account, fresh=True)
+
+    async def refresh(self, account: Account, *, fresh: bool = False, force_remote: bool = False) -> UserInfo:
+        # 调用方进入账号锁前可能已读取绑定，锁内以数据库中最新 token 和本地快照为准。
+        saved = await Store.account(account.id)
+        if saved is not None:
+            self._apply_saved_account(account, saved)
+        self._ensure_token_usable(account)
         try:
             info = await self.api.me(account.token, fresh=fresh)
         except ApiError as error:
@@ -482,7 +539,7 @@ class Service:
     async def renew_token_if_needed(self, account: Account) -> None:
         now = time.time()
         failure_key = "renew:" + account.id
-        if not self.failures.cooldown_ready(failure_key):
+        if not self.failures.cooldown_ready(failure_key) or not self.failures.network_ready(failure_key):
             return
         if account.token_renew_after > now:
             return
@@ -492,8 +549,18 @@ class Service:
             expires_at = await self.api.renew_token(account.token)
             if expires_at is not None and expires_at <= now:
                 raise DataError("token 续期返回的有效期未推进，原会话已保留。")
-        except MaintenanceError:
+        except (MaintenanceError, OperationStopped):
             raise
+        except UpstreamUnavailableError as error:
+            await self.failures.record_network_backoff(
+                failure_key, "后台token续期", error.details, account.id, quiet=True
+            )
+            return
+        except NetworkError as error:
+            await self.failures.record_network_backoff(
+                failure_key, "后台token续期", self.error_detail(error), account.id
+            )
+            return
         except WuwaError as error:
             if isinstance(error, ApiError) and error.is_auth:
                 await self.expire_account(account)
@@ -552,20 +619,16 @@ class Service:
     async def bind_token(self, event: Event, token: str, domestic: int | None = None) -> list[str | bytes]:
         owner = identity(event.bot_id, event.user_id)
         async with self.user_lock(owner):
-            info = await self.api.me(token)
+            info = await self.api.me(token, fresh=True)
             cuid = str(info.cuid)
             if domestic is None:
                 domestic = info.is_domestic
                 if domestic is None:
                     domestic = 0 if str(info.server_id) in NET_SERVER_IDS else 1
+            if info.is_domestic is not None and info.is_domestic != domestic:
+                raise WuwaError("token所属区服与指定区服不同，本次未保存；请指定正确区服。")
             target = account_id(cuid, domestic)
             async with self.account_lock(target):
-                # 等锁期间凭据和游戏状态可能改变；不能拿锁外验证快照覆盖当前账号。
-                info = await self.api.me(token, fresh=True)
-                if str(info.cuid) != cuid:
-                    raise DataError("锁内验证的CUID与首次验证不一致，本次未保存token。")
-                if info.is_domestic is not None and info.is_domestic != domestic:
-                    raise WuwaError("token所属区服与指定区服不同，本次未保存；请指定正确区服。")
                 account = await Store.account(target)
                 if account is None:
                     account = Account(id=target, cuid=cuid, domestic=domestic)
@@ -605,8 +668,9 @@ class Service:
                     raise
                 except Exception as error:
                     detail = self.error_detail(error)
-                    logger.error(f"[WuwaTappoUID] token更新成功但任务恢复失败：{detail}")
-                    resume_note = f"登录成功，但任务尚未恢复：{detail}；可稍后用 {command_prefix()}恢复。"
+                    logger.error(f"[WuwaTappoUID] token更新成功但任务恢复失败：{detail}", exc_info=False)
+                    reason = self.user_reason(error)
+                    resume_note = f"登录成功，但任务尚未恢复：{reason}；可稍后用 {command_prefix()}恢复。"
                 task = await Store.task(account.id)
         self.wake_notices()
         reply = await self.account_reply(account, task, event)
@@ -703,7 +767,7 @@ class Service:
         lines = [
             f"WT 状态\n绑定人数：{bound_people} 人\n开启任务人数：{task_people} 人（含暂停）",
             f"累计成功开箱：{total_chests} 个\n连续失败上限：{retry_limit()} 次",
-            f"运行任务：{stats['active']}；手动暂停：{stats['manual']}；鉴权暂停：{stats['auth']}",
+            f"运行任务：{stats['active']}；手动暂停：{stats['manual']}；鉴权暂停：{stats['auth']}；点击暂停：{stats['clicks']}",
             f"故障暂停：{stats['failure']}；路由暂停：{stats['route']}",
             f"待发通知：{stats['pending']}；最早等待：{waiting}；无法投递：{stats['unroutable']}",
             f"登录工作：本地 {local}，外置 {external}；待补写：{len(self.runtime.login._checkpoints)}",
@@ -768,7 +832,11 @@ class Service:
         self.wake_notices()
         prefix = f"CUID {mask_cuid(account.cuid)}："
         if not enabled:
-            return prefix + "已关闭中途推送，改为任务结束汇总；中断时仍补发已有结果。"
+            cap = UNSUBSCRIBED_MAX_BATCH
+            return (
+                f"{prefix}已关闭中途推送，改为任务续期或结束时汇总"
+                f"（单次累计满 {cap} 个自动汇总）；中断时仍补发已有结果。"
+            )
         if role_names:
             return (
                 prefix
@@ -797,7 +865,7 @@ class Service:
         task = await Store.task(key)
         unbound = not account.token and account.token_state == "expired"
         roles = parse_role_ids(account.subscribe_roles) if account.subscribed else None
-        threshold = effective_threshold(account.subscribe_threshold)
+        batch_limit = effective_threshold(account.subscribe_threshold) if account.subscribed else UNSUBSCRIBED_MAX_BATCH
         role_label = short_role_names(account.subscribe_role_names) if roles is not None else ""
         role_prefix = f"{role_label} · " if role_label else ""
         for (run_id, subscription_id), records in grouped.items():
@@ -814,11 +882,13 @@ class Service:
                     await Store.save(*skipped)
                 records = matched
             send_rest = force or unbound or task is None or task.run_id != run_id or task.status != "active"
-            while records and (send_rest or account.subscribed and len(records) >= threshold):
-                # 订阅按设定件数推送；未订阅保留整轮通知，绘图入口按页绘制。
-                size = min(len(records), threshold) if account.subscribed else len(records)
+            while records and (send_rest or len(records) >= batch_limit):
+                # 订阅按设定件数推送；未订阅在续期/结束时汇总，单次累计满 100 件也会自动切批汇总。
+                size = min(len(records), batch_limit)
                 batch, records = records[:size], records[size:]
-                head = f"{reason} · " if reason else ""
+                auto_cap = not send_rest and not account.subscribed
+                effective_reason = reason or (f"累计满 {UNSUBSCRIBED_MAX_BATCH} 个自动汇总" if auto_cap else "")
+                head = f"{effective_reason} · " if effective_reason else ""
                 stamp = date_text(batch[-1].created_at)
                 text = (
                     f"{role_prefix}本次 {len(batch)} 个 · 账号已解绑，未判定物品不标 NEW"
@@ -852,8 +922,12 @@ class Service:
         async with self.user_lock(owner):
             _, account = await self.bound(event)
             async with self.account_lock(account.id):
-                await self.refresh(account)
-                items = await self.read_bag(account) if bag else None
+                if bag:
+                    await self._local_or_refresh(account, touch_activity=True)
+                    items = await self.read_bag(account)
+                else:
+                    await self.refresh(account, fresh=True)
+                    items = None
         # 绘图只读取本次快照，不占用自动开箱所需的账号锁。
         if items is not None:
             answer: list[str | bytes] = list(await self.cards.backpack(account, items, event, filters))
@@ -868,15 +942,15 @@ class Service:
         async with self.user_lock(owner):
             _, account = await self.bound(event)
             async with self.account_lock(account.id):
-                await self.refresh(account)
+                await self._local_or_refresh(account, touch_activity=True)
                 items = await self.read_bag(account)
         images: list[str | bytes] = list(await self.cards.atlas(account, items, event, filters))
         self.wake_notices()
         return images
 
-    async def read_bag(self, account: Account, *, fresh: bool = False) -> list[Item]:
+    async def read_bag(self, account: Account, *, fresh: bool = False, retry: bool = True) -> list[Item]:
         try:
-            return await self.api.bags(account.token, fresh=fresh)
+            return await self.api.bags(account.token, fresh=fresh, retry=retry)
         except ApiError as error:
             if not error.is_auth:
                 raise
@@ -896,7 +970,7 @@ class Service:
                         await self.expire_account(account)
                         raise AuthenticationError(command_hint(TOKEN_EXPIRED_MESSAGE)) from None
                     raise
-                except MaintenanceError:
+                except (MaintenanceError, OperationStopped):
                     raise
                 except WuwaError as error:
                     logger.warning(f"[WuwaTappoUID] 兑换结果未确认：{self.error_detail(error)}")
@@ -952,6 +1026,10 @@ class Service:
     async def chest_statistics(self, event: Event, period: StatisticsPeriod) -> list[str | bytes]:
         async with self.user_lock(identity(event.bot_id, event.user_id)):
             _, account = await self.bound(event, allow_expired=True)
+            now = time.time()
+            if now - account.verified_at > 86400:
+                account.verified_at = now
+                await Store.touch_account(account.id, now)
             first_at, groups = await Store.chest_history(account.id, period.since, period.until)
         stats = await asyncio.to_thread(ChestStatistics.aggregate, groups)
         return [await self.cards.chest_statistics(account, event, period, stats, first_at)]
@@ -978,22 +1056,30 @@ class Service:
         task: ChestTask | None = None,
         current_info: UserInfo | None = None,
     ) -> tuple[UserInfo, int, str]:
-        before = current_info if current_info is not None else await self.refresh(account)
+        before = current_info if current_info is not None else await self._local_or_refresh(account)
         self.check_deadline(task)
         if self.closing:
             return before, 0, "插件正在重新加载，本次未提交点击。"
         target = before.total_click_count + number
+        room = str(before.room_no or before.id)
         problem = ""
         submission_error = None
+        need_sync_retry = False
         try:
-            ack = await self.api.set_clicks(account.token, target, task.expires_at if task is not None else None)
+            ack, synced = await self.api.set_clicks(
+                account.token, target, task.expires_at if task is not None else None, room=room
+            )
+            base_info = synced.merge_saved(account.info) if synced is not None else before
             if ack in CODE_OK:
-                after = before.model_copy(update={"total_click_count": target})
+                after = base_info.model_copy(update={"total_click_count": max(base_info.total_click_count, target)})
                 account.info = after.model_dump_json()
                 account.verified_at = time.time()
                 await Store.save(account)
-                return after, number, ""
-            problem = str(ApiError(ack))
+                return after, after.total_click_count - before.total_click_count, ""
+            if ack == 80022:
+                need_sync_retry = True
+            else:
+                problem = str(ApiError(ack))
         except OperationStopped as error:
             return before, 0, str(error)
         except ApiError as error:
@@ -1002,12 +1088,49 @@ class Service:
                 raise AuthenticationError(command_hint(TOKEN_EXPIRED_MESSAGE)) from None
             if task is not None and error.code == 10014:
                 raise
-            problem = str(error)
+            if error.code == 80022:
+                need_sync_retry = True
+            else:
+                problem = str(error)
         except (NetworkError, DataError) as error:
             submission_error = error
             problem = str(error)
-        # 仅在提交异常或返回非成功码（如 80022）时回读服务端值；保留单调合并避免冲掉刚推进的本地冷却。
+        # 本地点击快照落后触发 80022 或异常时回读服务端真实值；保留单调合并避免冲掉刚推进的本地冷却。
         after = await self.refresh(account, fresh=True)
+        if need_sync_retry:
+            if task is not None and after.remaining >= CHEST_CLICK_COST:
+                return after, after.total_click_count - before.total_click_count, ""
+            self.check_deadline(task)
+            retry_target = after.total_click_count + number
+            try:
+                ack2, synced2 = await self.api.set_clicks(
+                    account.token,
+                    retry_target,
+                    task.expires_at if task is not None else None,
+                    room=str(after.room_no or after.id),
+                )
+                if ack2 in CODE_OK:
+                    merged2 = synced2.merge_saved(account.info) if synced2 is not None else after
+                    updated = merged2.model_copy(
+                        update={"total_click_count": max(merged2.total_click_count, retry_target)}
+                    )
+                    account.info = updated.model_dump_json()
+                    account.verified_at = time.time()
+                    await Store.save(account)
+                    return updated, updated.total_click_count - before.total_click_count, ""
+                problem = str(ApiError(ack2))
+            except OperationStopped as error:
+                return after, after.total_click_count - before.total_click_count, str(error)
+            except ApiError as error:
+                if error.is_auth:
+                    await self.expire_account(account)
+                    raise AuthenticationError(command_hint(TOKEN_EXPIRED_MESSAGE)) from None
+                if task is not None and error.code == 10014:
+                    raise
+                problem = str(error)
+            except (NetworkError, DataError) as error:
+                submission_error = error
+                problem = str(error)
         delta = after.total_click_count - before.total_click_count
         if task is not None and delta <= 0 and submission_error is not None:
             raise submission_error
@@ -1053,12 +1176,12 @@ class Service:
             run_at if run_at is not None else (task.expires_at if task.status == "paused" else task.next_check)
         )
         scheduler.add_job(
-            self.tick,
+            self.runtime.background_entry(self.tick),
             "date",
             run_date=datetime.fromtimestamp(max(time.time() + 0.1, target_time), timezone.utc),
             args=[task.account_id],
             id=self.job_id(task.account_id),
-            name="WuwaTappo 账号宝箱检查",
+            name="WuwaTappo 自动开箱",
             replace_existing=True,
             misfire_grace_time=None,
             # tick 在收尾时给自己排下一次；只允许 1 个实例时，本次未结束就到点的一次性任务会被跳过并丢失。
@@ -1078,9 +1201,18 @@ class Service:
         if task.status == "paused":
             return max(now + 0.1, task.expires_at)
         if retry:
-            # 失败后不使用已经过去的提醒/到期点，避免 0.1 秒循环。
-            wakeup = max(now + 60, self.failures.retry_after("check:" + task.account_id))
-            return min(wakeup, task.expires_at) if task.expires_at > now else wakeup
+            # 退避期间仍准点响应尚未发过的剩余 1 小时续期提醒与任务到期收尾，避免错过提醒。
+            wakeup = max(
+                now + 60,
+                self.failures.retry_after("check:" + task.account_id),
+                self.failures.network_retry_after("check:" + task.account_id),
+            )
+            candidates = [wakeup]
+            if task.expires_at > now:
+                candidates.append(task.expires_at)
+            if not task.reminded and task.expires_at - RENEW_WINDOW > now:
+                candidates.append(task.expires_at - RENEW_WINDOW)
+            return max(now + 0.1, min(candidates))
         candidates = [task.expires_at]
         if not task.reminded:
             # 剩余不超过 1 小时进入提醒与续期窗口。
@@ -1115,16 +1247,22 @@ class Service:
                     else:
                         action = "任务正在运行。"
                     if 0 < task.remaining(now) <= RENEW_WINDOW:
+                        latest = await Store.account(account.id)
+                        if latest is not None:
+                            account = latest
+                        if not account.subscribed:
+                            await self._flush_pending_opens(account.id, task)
+                            await self.queue_results(account.id, force=True, reason="任务续期汇总")
                         task.expires_at += hours * 3600
                         task.reminded = False
                         if task.status == "paused":
                             task.next_check = task.expires_at
                         else:
-                            latest = await Store.account(account.id)
-                            if latest is not None:
-                                account = latest
                             saved_info = UserInfo.model_validate_json(account.info) if account.info else None
-                            retrying = self.failures.attempts("check:" + account.id) > 0
+                            retrying = (
+                                self.failures.attempts("check:" + account.id) > 0
+                                or self.failures.network_attempts("check:" + account.id) > 0
+                            )
                             task.next_check = self.next_wakeup(task, saved_info, retry=retrying)
                         action += f"已在原到期时间上续期 {hours} 小时。"
                     await Store.save(task)
@@ -1393,7 +1531,7 @@ class Service:
                         self._write_pending_file, self._pending_path, payload.model_dump_json().encode()
                     )
             except OSError as error:
-                logger.error(f"[WuwaTappoUID] 待补写队列落盘失败：{error}")
+                logger.error(f"[WuwaTappoUID] 待补写队列落盘失败：{error}", exc_info=False)
 
     async def load_pending_writes(self) -> None:
         async with self._pending_write_lock:
@@ -1403,7 +1541,7 @@ class Service:
                 raw = await asyncio.to_thread(self._pending_path.read_text, "utf-8")
                 payload = PendingWrites.model_validate_json(raw)
             except (OSError, ValidationError) as error:
-                logger.error(f"[WuwaTappoUID] 待补写队列文件读取失败，已忽略损坏数据：{error}")
+                logger.error(f"[WuwaTappoUID] 待补写队列文件读取失败，已忽略损坏数据：{error}", exc_info=False)
                 return
         for item in payload.opens:
             bucket = self._pending_opens.setdefault(item.account_id, [])
@@ -1580,28 +1718,33 @@ class Service:
         raise RuntimeError("开箱重试流程没有产生结果")
 
     @tracked_method
+    @background_task
     @with_read_cache
     async def tick(self, key: str) -> None:
         if self.closing or not self.database_ready:
             return
         attempts_before = self.failures.attempts("check:" + key)
+        net_before = self.failures.network_attempts("check:" + key)
         try:
-            await self._check_account(key)
+            await self._run_chest_round(key)
             self.wake_notices()
         except SQLAlchemyError as error:
             await self.disable_database(error)
-        except MaintenanceError:
+        except (MaintenanceError, OperationStopped):
             return
         except Exception as error:
-            if self.failures.attempts("check:" + key) > attempts_before:
+            if (
+                self.failures.attempts("check:" + key) > attempts_before
+                or self.failures.network_attempts("check:" + key) > net_before
+            ):
                 return
             if self.failures.attempts("check:" + key) == 0:
-                logger.exception("[WuwaTappoUID] 账号检查未完成")
-            failure = await self.failures.fail("check:" + key, "账号检查", self.error_detail(error), key)
+                logger.exception("[WuwaTappoUID] 自动开箱未完成")
+            failure = await self.failures.fail("check:" + key, "自动开箱", self.error_detail(error), key)
             if failure.blocked:
                 self.unschedule(key)
 
-    async def _check_account(self, key: str) -> None:
+    async def _run_chest_round(self, key: str) -> None:
         async with self.account_lock(key):
             if self.closing or not self.database_ready:
                 return
@@ -1643,13 +1786,16 @@ class Service:
                             task_expires_at=task.expires_at,
                         ),
                     )
-                if not self.failures.allows("check:" + key):
+                if not self.failures.allows("check:" + key) or not self.failures.network_ready("check:" + key):
                     retry = True
                     return
                 account = await Store.account(key)
                 if account is None:
                     raise DataError("任务关联的账号数据缺失。")
-                info = await self.refresh(account)
+                info = await self._local_or_refresh(account)
+                now = time.time()
+                if all(info.cooldown(side) > now for side in ("left", "right")):
+                    return
                 for side in ("left", "right"):
                     if self.closing:
                         break
@@ -1660,14 +1806,27 @@ class Service:
                         info = await self.open_side(account, task, side, info)
                     except ApiError as error:
                         if error.code == 70006:
-                            retry = True
+                            info = await self.refresh(account, fresh=True)
                             continue
                         if error.code == 70003:
                             info = await self.refresh(account, fresh=True, force_remote=True)
-                            await self.task_failure(task, error)
-                            interrupted = True
-                            retry = True
-                            return
+                            if info.cooldown(side) <= time.time():
+                                try:
+                                    info = await self.open_side(account, task, side, info)
+                                except ApiError as retry_error:
+                                    if retry_error.code == 70006:
+                                        info = await self.refresh(account, fresh=True)
+                                        continue
+                                    if retry_error.code in (70004, 10014):
+                                        retry = True
+                                        break
+                                    await self.task_failure(task, retry_error)
+                                    interrupted = True
+                                    retry = True
+                                    return
+                                else:
+                                    continue
+                            continue
                         if error.code in (70004, 10014):
                             retry = True
                             break
@@ -1682,7 +1841,7 @@ class Service:
             except ClicksUnavailable as error:
                 interrupted = True
                 task.status = "paused"
-                task.pause_reason = "failure"
+                task.pause_reason = "clicks"
                 task.paused_at = None
                 task.next_check = task.expires_at
                 await self.failures.success("check:" + key)
@@ -1697,11 +1856,13 @@ class Service:
                         ),
                     ),
                 )
-            except NetworkError as error:
-                # 每轮网络请求自身有有限重试；持续失败也有后台轮次上限。
-                await self.task_failure(task, error)
+            except UpstreamUnavailableError as error:
+                await self.failures.record_network_backoff("check:" + key, "自动开箱", error.details, key, quiet=True)
                 retry = True
-                interrupted = True
+            except NetworkError as error:
+                # 瞬时网络超时与服务端抖动保持 active 自动退避重试，不暂停任务、不打扰用户。
+                await self.failures.record_network_backoff("check:" + key, "自动开箱", self.error_detail(error), key)
+                retry = True
             except AuthenticationError:
                 interrupted = True
                 task.status = "paused"
@@ -1734,7 +1895,7 @@ class Service:
                 await self.disable_database(error)
             except Exception as error:
                 if self.failures.attempts("check:" + key) == 0:
-                    logger.exception("[WuwaTappoUID] 宝箱检查出现意外错误")
+                    logger.exception("[WuwaTappoUID] 自动开箱出现意外错误")
                 await self.task_failure(task, error)
                 retry = True
                 interrupted = True
@@ -1794,7 +1955,10 @@ class Service:
                 ):
                     task.status = "paused"
                     task.pause_reason = "failure"
+                    if task.paused_at is None:
+                        task.paused_at = time.time()
                 if task.timer_paused:
+                    await Store.save(task)
                     self.unschedule(task.account_id)
                     return
                 # 不改变 started_at / expires_at；停机期间不补开历史轮次。
@@ -1818,7 +1982,32 @@ class Service:
             midnight = datetime.now(CHINA).replace(hour=0, minute=0, second=0, microsecond=0)
             cutoff = (midnight - timedelta(days=days - 1)).timestamp()
             daily_cutoff = (midnight - timedelta(days=29)).timestamp()
-            records = other = 0
+            inactive_cutoff = time.time() - INACTIVE_RETENTION_DAYS * 86400
+            records = other = expired_paused = cleaned_accounts = 0
+            for stale_key in await HistoryArchive.stale_paused_task_accounts(inactive_cutoff):
+                if self.closing or not self.database_ready:
+                    return
+                if self.account_lock(stale_key).locked():
+                    continue
+                async with self.account_lock(stale_key):
+                    if await HistoryArchive.expire_stale_paused_task(stale_key, inactive_cutoff):
+                        self.unschedule(stale_key)
+                        expired_paused += 1
+            for candidate_key in await HistoryArchive.inactive_account_candidates(inactive_cutoff):
+                if self.closing or not self.database_ready:
+                    return
+                if self.account_lock(candidate_key).locked():
+                    continue
+                async with self.account_lock(candidate_key):
+                    deleted, retired_token = await HistoryArchive.delete_inactive_account(
+                        candidate_key, inactive_cutoff
+                    )
+                    if deleted:
+                        self.unschedule(candidate_key)
+                        if retired_token:
+                            self.api.retire_token(retired_token)
+                        await self.failures.reset_account(candidate_key)
+                        cleaned_accounts += 1
             for _ in range(10):
                 if self.closing or not self.database_ready:
                     return
@@ -1829,7 +2018,8 @@ class Service:
                 if archived.quarantined:
                     logger.error(
                         f"[WuwaTappoUID] 已隔离异常开箱流水 {len(archived.quarantined)} 条，"
-                        f"流水ID {','.join(archived.quarantined[:10])}。"
+                        f"流水ID {','.join(archived.quarantined[:10])}。",
+                        exc_info=False,
                     )
                     await self.failures.fail(
                         "history-data",
@@ -1844,10 +2034,13 @@ class Service:
             # 有积压时下分钟继续，空闲时每小时检查；配置变化在下一次分钟巡检生效。
             self._archive_next = time.time() + (60 if archived.processed or cleaned else 3600)
             await self.failures.success("history")
-            if records or other:
-                logger.info(
-                    f"[WuwaTappoUID] 历史归档完成：开箱流水 {records} 条，已完成记录及过期按日汇总 {other} 条。"
-                )
+            if records or other or expired_paused or cleaned_accounts:
+                parts = [f"开箱流水 {records} 条，已完成记录及过期按日汇总 {other} 条"]
+                if expired_paused:
+                    parts.append(f"超期冻结任务 {expired_paused} 个")
+                if cleaned_accounts:
+                    parts.append(f"超 {INACTIVE_RETENTION_DAYS} 天不活跃账号 {cleaned_accounts} 个")
+                logger.info(f"[WuwaTappoUID] 历史归档完成：{'，'.join(parts)}。")
         except SQLAlchemyError as error:
             await self.disable_database(error)
         except Exception as error:
@@ -1856,6 +2049,7 @@ class Service:
             await self.failures.fail("history", "历史归档", self.error_detail(error), delay=300)
 
     @tracked_method
+    @background_task
     @with_read_cache
     async def maintain(self) -> None:
         """每分钟执行：补排丢失了下次检查的任务、保活临期 token，再补发待提交的通知。"""
@@ -1872,7 +2066,7 @@ class Service:
             await self.failures.success("maintain")
         except SQLAlchemyError as error:
             await self.disable_database(error)
-        except MaintenanceError:
+        except (MaintenanceError, OperationStopped):
             return
         except Exception as error:
             if self.failures.attempts("maintain") == 0:
@@ -1930,7 +2124,7 @@ class Service:
                         await self.failures.success("results:" + key)
                     except SQLAlchemyError:
                         raise
-                    except MaintenanceError:
+                    except (MaintenanceError, OperationStopped):
                         continue
                     except Exception as error:
                         await self.failures.fail(
@@ -1950,7 +2144,7 @@ class Service:
                         await self.renew_token_if_needed(account)
                     except AuthenticationError:
                         continue
-                    except MaintenanceError:
+                    except (MaintenanceError, OperationStopped):
                         break
         self.wake_notices()
 
@@ -1964,11 +2158,18 @@ class Service:
         return notifications.cache_notice_image(self, key, revision, name, prefix, body)
 
     async def notice_messages(
-        self, notice: Notice, event: Event, account: Account | None, contexts: dict[str, ResultContext]
+        self,
+        notice: Notice,
+        event: Event,
+        account: Account | None,
+        contexts: dict[str, ResultContext],
+        *,
+        bag_degraded: bool = False,
     ) -> list[Message]:
-        return await notifications.notice_messages(self, notice, event, account, contexts)
+        return await notifications.notice_messages(self, notice, event, account, contexts, bag_degraded=bag_degraded)
 
     @tracked_method
+    @background_task
     async def flush_notices(self) -> None:
         return await notifications.flush_notices(self)
 
@@ -1986,8 +2187,9 @@ class Service:
         notices: list[Notice],
         account: Account | None,
         progress: list[Progress] | None,
-        unchecked: bool,
+        *,
+        bag_degraded: bool = False,
     ) -> bool:
         return await notifications._send_notice_group(
-            self, key, subscription_id, event, notices, account, progress, unchecked
+            self, key, subscription_id, event, notices, account, progress, bag_degraded=bag_degraded
         )
