@@ -52,6 +52,7 @@ class LoginStore:
         row.external_result_pending = False
         if row.status not in ("pending", "verifying"):
             row.external_synced = True
+            row.external_state = ""
             row.external_poll_token = ""
         session.add(row)
         return True
@@ -63,6 +64,7 @@ class LoginStore:
         if row is None or row.expires_at > now:
             return False
         row.external_synced = True
+        row.external_state = ""
         row.external_poll_token = ""
         row.external_result_pending = False
         session.add(row)
@@ -212,6 +214,8 @@ class LoginStore:
         message: str,
         result: str,
         notice_text: str,
+        *,
+        attempt_nonce: str = "",
     ) -> bool:
         row = await session.get(LoginSession, key)
         if row is None or row.status == "revoked":
@@ -233,7 +237,9 @@ class LoginStore:
                     session.add(account)
         row.external_result_pending = bool(row.external_url and row.expires_at > time.time())
         session.add(row)
-        notice_id = digest(key + ":" + status + ":" + message)[:32]
+        # 待验证允许用户多次点击“继续登录”，带上本次补写 nonce 防止相同临时错误被旧已发通知去重吞掉。
+        nonce = f":{attempt_nonce}" if status == "verifying" and attempt_nonce else ""
+        notice_id = digest(f"{key}:{status}{nonce}:{message}")[:32]
         if notice_text and await session.get(Notice, notice_id) is None:
             session.add(
                 Notice(id=notice_id, subscription_id=row.subscription_id, account_id=row.account_id, text=notice_text)

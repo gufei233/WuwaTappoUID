@@ -1,8 +1,11 @@
 """插件专属表和 GS 数据库会话封装。"""
 
+import asyncio
 import hashlib
 import json
 import time
+from collections.abc import Collection
+from contextlib import nullcontext
 from uuid import uuid4
 
 from gsuid_core.logger import logger
@@ -29,13 +32,23 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.engine import CursorResult
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import Field, SQLModel, col, select
 
 from .command_text import command_hint
 from .diagnostics import timed
 from .schema import DatabaseSchemaError, DataError, OpenResult, UserInfo
-from .subscription import short_role_names, subscription_label
+from .subscription import (
+    UNSUBSCRIBED_MAX_BATCH,
+    effective_threshold,
+    short_role_names,
+    subscription_label,
+)
+
+
+def _float64(*, nullable: bool = False) -> Column:
+    return Column(Float(53), nullable=nullable)
 
 
 def new_id() -> str:
@@ -54,19 +67,19 @@ class Account(SQLModel, table=True):
     domestic: int
     token: str = Field(default="", sa_column=Column(Text, nullable=False), repr=False)
     info: str = Field(default="", sa_column=Column(Text, nullable=False))
-    verified_at: float = 0
-    token_expires_at: float = 0
-    token_renew_after: float = 0
+    verified_at: float = Field(default=0, sa_column=_float64())
+    token_expires_at: float = Field(default=0, sa_column=_float64())
+    token_renew_after: float = Field(default=0, sa_column=_float64())
     token_state: str = Field(default="ready", max_length=32)
     sdk_token: str = Field(default="", sa_column=Column(Text, nullable=False), repr=False)
     sdk_openid: str = Field(default="", max_length=128)
     sdk_username: str = Field(default="", max_length=128)
-    sdk_expires_at: float = 0
+    sdk_expires_at: float = Field(default=0, sa_column=_float64())
     sdk_owner_id: str = Field(default="", max_length=64)
     subscribed: bool = False
     subscribe_threshold: int = 10
     subscribe_roles: str = Field(default="", sa_column=Column(Text, nullable=False))
-    subscribe_role_names: str = Field(default="", max_length=128)
+    subscribe_role_names: str = Field(default="", sa_column=Column(Text, nullable=False))
     bag_snapshot: str = Field(default="", sa_column=Column(Text, nullable=False), repr=False)
 
     @property
@@ -99,7 +112,7 @@ class Binding(SQLModel, table=True):
 
 class AccountLink(SQLModel, table=True):
     __tablename__ = "wt_account_link"
-    __table_args__ = {"extend_existing": True}
+    __table_args__ = (Index("ix_wt_account_link_account", "account_id"), {"extend_existing": True})
     owner_id: str = Field(primary_key=True, max_length=64)
     account_id: str = Field(primary_key=True, max_length=64)
 
@@ -112,9 +125,9 @@ class LoginSession(SQLModel, table=True):
     platform: str = Field(max_length=64)
     user_id: str = Field(max_length=128)
     subscription_id: int = Field(index=True)
-    expires_at: float
+    expires_at: float = Field(sa_column=_float64())
     status: str = Field(default="pending", max_length=16)
-    account_id: str = Field(default="", max_length=64)
+    account_id: str = Field(default="", index=True, max_length=64)
     token_digest: str = Field(default="", max_length=64, repr=False)
     message: str = Field(default="", sa_column=Column(Text, nullable=False))
     result: str = Field(default="{}", sa_column=Column(Text, nullable=False))
@@ -138,13 +151,13 @@ class ChestTask(SQLModel, table=True):
     subscription_id: int = Field(index=True)
     status: str = Field(default="active", max_length=16)
     pause_reason: str = Field(default="", max_length=32)
-    started_at: float
-    expires_at: float
-    next_check: float
+    started_at: float = Field(sa_column=_float64())
+    expires_at: float = Field(sa_column=_float64())
+    next_check: float = Field(sa_column=_float64())
     reminded: bool = False
     successes: int = 0
     failures: int = 0
-    paused_at: float | None = None
+    paused_at: float | None = Field(default=None, sa_column=_float64(nullable=True))
 
     @property
     def timer_paused(self) -> bool:
@@ -171,7 +184,7 @@ class ChestRecord(SQLModel, table=True):
     run_id: str = Field(index=True, max_length=32)
     subscription_id: int = Field(index=True)
     side: str = Field(max_length=8)
-    created_at: float = Field(default_factory=time.time)
+    created_at: float = Field(default_factory=time.time, sa_column=_float64())
     state: str = Field(default="success", index=True, max_length=16)
     before_info: str = Field(default="", sa_column=Column(Text, nullable=False))
     result: str = Field(default="", sa_column=Column(Text, nullable=False))
@@ -191,24 +204,24 @@ class Notice(SQLModel, table=True):
     id: str = Field(default_factory=new_id, primary_key=True, max_length=32)
     subscription_id: int = Field(index=True)
     account_id: str = Field(index=True, max_length=64)
-    created_at: float = Field(default_factory=time.time)
+    created_at: float = Field(default_factory=time.time, sa_column=_float64())
     text: str = Field(sa_column=Column(Text, nullable=False))
     # 发送时按这两项取物品图；为空就是纯文字通知。
     asset_id: str = Field(default="", max_length=32)
     rarity: str = Field(default="", max_length=32)
     submitted: bool = Field(default=False, index=True)
-    submitted_at: float | None = None
+    submitted_at: float | None = Field(default=None, sa_column=_float64(nullable=True))
     delivery_state: str = Field(
         default="pending", sa_column=Column(String(16), nullable=False, server_default="pending")
     )
-    finished_at: float | None = Field(default=None, sa_column=Column(Float, nullable=True))
+    finished_at: float | None = Field(default=None, sa_column=_float64(nullable=True))
     new_checked: bool = False
     attempts: int = 0
     last_error: str = Field(default="", max_length=160)
     record_ids: str = Field(default="", sa_column=Column(Text, nullable=False))
     available_clicks: int | None = None
     task_run_id: str = Field(default="", max_length=32)
-    task_expires_at: float | None = Field(default=None, sa_column=Column(Float, nullable=True))
+    task_expires_at: float | None = Field(default=None, sa_column=_float64(nullable=True))
 
 
 class SynthesisRecord(SQLModel, table=True):
@@ -217,7 +230,7 @@ class SynthesisRecord(SQLModel, table=True):
     id: str = Field(default_factory=new_id, primary_key=True, max_length=32)
     run_id: str = Field(index=True, max_length=32)
     account_id: str = Field(index=True, max_length=64)
-    created_at: float = Field(default_factory=time.time)
+    created_at: float = Field(default_factory=time.time, sa_column=_float64())
     mode: str = Field(max_length=16)
     material_ids: str = Field(sa_column=Column(Text, nullable=False))
     before_quantity: int
@@ -239,7 +252,7 @@ class ChestSummary(SQLModel, table=True):
     result: str = Field(default="", sa_column=Column(Text, nullable=False))
     quantity: int = 0
     clicks: int = 0
-    first_at: float
+    first_at: float = Field(sa_column=_float64())
 
 
 # 按 GS 官方流程注册补列；旧数据使用默认值，不要求回填历史账号关联。
@@ -263,13 +276,13 @@ ADDED_COLUMNS = {
         "subscribed": "BOOLEAN NOT NULL DEFAULT FALSE",
         "subscribe_threshold": "INTEGER NOT NULL DEFAULT 10",
         "subscribe_roles": "TEXT NOT NULL DEFAULT ''",
-        "subscribe_role_names": "VARCHAR(128) NOT NULL DEFAULT ''",
-        "token_expires_at": "FLOAT NOT NULL DEFAULT 0",
-        "token_renew_after": "FLOAT NOT NULL DEFAULT 0",
+        "subscribe_role_names": "TEXT NOT NULL DEFAULT ''",
+        "token_expires_at": "DOUBLE PRECISION NOT NULL DEFAULT 0",
+        "token_renew_after": "DOUBLE PRECISION NOT NULL DEFAULT 0",
         "token_state": "VARCHAR(32) NOT NULL DEFAULT 'ready'",
         "bag_snapshot": "TEXT NOT NULL DEFAULT ''",
     },
-    "wt_chest_task": {"paused_at": "FLOAT DEFAULT NULL"},
+    "wt_chest_task": {"paused_at": "DOUBLE PRECISION DEFAULT NULL"},
     # 已有记录不重新推送；新记录由模型显式写入空 notice_id。
     "wt_chest_record": {
         "notice_id": "VARCHAR(32) NOT NULL DEFAULT 'legacy'",
@@ -283,16 +296,16 @@ ADDED_COLUMNS = {
         "available_clicks": "BIGINT DEFAULT NULL",
         "new_checked": "BOOLEAN NOT NULL DEFAULT FALSE",
         "delivery_state": "VARCHAR(16) NOT NULL DEFAULT 'pending'",
-        "finished_at": "FLOAT DEFAULT NULL",
+        "finished_at": "DOUBLE PRECISION DEFAULT NULL",
         "task_run_id": "VARCHAR(32) NOT NULL DEFAULT ''",
-        "task_expires_at": "FLOAT DEFAULT NULL",
+        "task_expires_at": "DOUBLE PRECISION DEFAULT NULL",
     },
 }
-exec_list.extend(
-    f"ALTER TABLE {table} ADD COLUMN {name} {column_type}"
-    for table, columns in ADDED_COLUMNS.items()
-    for name, column_type in columns.items()
-)
+for _table, _columns in ADDED_COLUMNS.items():
+    for _name, _column_type in _columns.items():
+        _sql = f"ALTER TABLE {_table} ADD COLUMN {_name} {_column_type}"
+        if _sql not in exec_list:
+            exec_list.append(_sql)
 PLUGIN_TABLE_NAMES = (
     "wt_account",
     "wt_binding",
@@ -306,19 +319,39 @@ PLUGIN_TABLE_NAMES = (
 )
 
 
+def _add_column(connection: Connection, table: str, name: str, column_type: str) -> None:
+    dialect = connection.dialect.name
+    if dialect in ("mysql", "mariadb") and column_type.upper().startswith("TEXT NOT NULL DEFAULT ''"):
+        connection.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} TEXT NULL"))
+        connection.execute(text(f"UPDATE {table} SET {name} = '' WHERE {name} IS NULL"))
+        connection.execute(text(f"ALTER TABLE {table} MODIFY COLUMN {name} TEXT NOT NULL"))
+        return
+    ddl = column_type.replace("DOUBLE PRECISION", "DOUBLE") if dialect in ("mysql", "mariadb") else column_type
+    connection.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
+
+
 def _ensure_schema(connection: Connection) -> list[str]:
     tables = [SQLModel.metadata.tables[name] for name in PLUGIN_TABLE_NAMES]
     # 启动前钩子可能被其他插件的异常跳过，补建仅本插件的表。
     SQLModel.metadata.create_all(connection, tables=tables)
     changes = []
+    dialect = connection.dialect.name
     for table, columns in ADDED_COLUMNS.items():
-        existing = {column["name"] for column in inspect(connection).get_columns(table)}
+        existing = {column["name"]: column for column in inspect(connection).get_columns(table)}
         for name, column_type in columns.items():
             if name not in existing:
-                connection.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {column_type}"))
+                _add_column(connection, table, name, column_type)
                 changes.append(f"新增 {table}.{name}")
+    # 0.1.66 将 subscribe_role_names 放宽为 TEXT；非 SQLite 旧库自动扩列防止长角色列表截断。
+    account_columns = {column["name"]: column for column in inspect(connection).get_columns("wt_account")}
+    role_col = account_columns.get("subscribe_role_names")
+    if dialect != "sqlite" and role_col is not None and getattr(role_col["type"], "length", None) is not None:
+        if dialect in ("mysql", "mariadb"):
+            connection.execute(text("ALTER TABLE wt_account MODIFY COLUMN subscribe_role_names TEXT NOT NULL"))
+        else:
+            connection.execute(text("ALTER TABLE wt_account ALTER COLUMN subscribe_role_names TYPE TEXT"))
+        changes.append("扩列 wt_account.subscribe_role_names")
     # 0.1.40 首装创建的旧列没有服务端默认值；删除废弃快照列，避免新账号插入触发非空约束。
-    account_columns = {column["name"] for column in inspect(connection).get_columns("wt_account")}
     for name in ("role_info", "roles_updated_at"):
         if name in account_columns:
             connection.execute(text(f"ALTER TABLE wt_account DROP COLUMN {name}"))
@@ -326,40 +359,68 @@ def _ensure_schema(connection: Connection) -> list[str]:
     missing = []
     inspector = inspect(connection)
     for table in tables:
-        existing = {column["name"] for column in inspector.get_columns(table.name)}
-        missing.extend(f"{table.name}.{column.name}" for column in table.columns if column.name not in existing)
+        existing_names = {column["name"] for column in inspector.get_columns(table.name)}
+        missing.extend(f"{table.name}.{column.name}" for column in table.columns if column.name not in existing_names)
     if missing:
         raise DatabaseSchemaError(f"插件数据库缺少字段：{'、'.join(missing)}；后台任务不会启动。")
-    connection.execute(
-        text(
-            "UPDATE wt_notice SET delivery_state = 'submitted', "
-            "finished_at = COALESCE(submitted_at, created_at) "
-            "WHERE submitted = TRUE AND delivery_state = 'pending'"
+    # 仅在确实存在旧数据时执行一次性回填 DML，避免正常热重载无意义申请 SQLite 写锁。
+    if connection.execute(
+        text("SELECT 1 FROM wt_notice WHERE submitted = TRUE AND delivery_state = 'pending' LIMIT 1")
+    ).first():
+        connection.execute(
+            text(
+                "UPDATE wt_notice SET delivery_state = 'submitted', "
+                "finished_at = COALESCE(submitted_at, created_at) "
+                "WHERE submitted = TRUE AND delivery_state = 'pending'"
+            )
         )
-    )
-    connection.execute(
+    if connection.execute(
         text(
-            "INSERT INTO wt_account_link (owner_id, account_id) "
-            "SELECT b.id, b.account_id FROM wt_binding b JOIN wt_account a ON a.id = b.account_id "
-            "WHERE NOT EXISTS (SELECT 1 FROM wt_account_link l WHERE l.owner_id = b.id AND l.account_id = b.account_id)"
+            "SELECT 1 FROM wt_binding b JOIN wt_account a ON a.id = b.account_id "
+            "WHERE NOT EXISTS ("
+            "SELECT 1 FROM wt_account_link l WHERE l.owner_id = b.id AND l.account_id = b.account_id"
+            ") LIMIT 1"
         )
-    )
-    connection.execute(
-        text(
-            "UPDATE wt_account SET token_state = CASE WHEN token = '' THEN 'expired' ELSE 'pending' END "
-            "WHERE token_state = 'login_unconfirmed'"
+    ).first():
+        connection.execute(
+            text(
+                "INSERT INTO wt_account_link (owner_id, account_id) "
+                "SELECT b.id, b.account_id FROM wt_binding b JOIN wt_account a ON a.id = b.account_id "
+                "WHERE NOT EXISTS ("
+                "SELECT 1 FROM wt_account_link l WHERE l.owner_id = b.id AND l.account_id = b.account_id"
+                ")"
+            )
         )
-    )
+    if connection.execute(text("SELECT 1 FROM wt_account WHERE token_state = 'login_unconfirmed' LIMIT 1")).first():
+        connection.execute(
+            text(
+                "UPDATE wt_account SET token_state = CASE WHEN token = '' THEN 'expired' ELSE 'pending' END "
+                "WHERE token_state = 'login_unconfirmed'"
+            )
+        )
     # create_all 跳过已有表时也跳过新增索引，升级时单独创建。
     for table in tables:
+        existing_indexes = {idx["name"] for idx in inspector.get_indexes(table.name)}
         for index in table.indexes:
-            index.create(connection, checkfirst=True)
+            if index.name not in existing_indexes:
+                index.create(connection, checkfirst=True)
     return changes
 
 
 async def ensure_database_schema() -> None:
-    async with base_models.engine.begin() as connection:
-        changes = await connection.run_sync(_ensure_schema)
+    gate = getattr(base_models, "sqlite_gated_write", None)
+    for attempt in range(3):
+        try:
+            ctx = gate("WuwaTappoUID:schema") if callable(gate) else nullcontext()
+            async with ctx, base_models.engine.begin() as connection:
+                changes = await connection.run_sync(_ensure_schema)
+            break
+        except OperationalError as error:
+            lowered = str(error).lower()
+            if attempt < 2 and ("locked" in lowered or "busy" in lowered):
+                await asyncio.sleep(0.5 * (attempt + 1))
+                continue
+            raise
     if changes:
         logger.info(f"[WuwaTappoUID] 数据库迁移完成：{'、'.join(changes)}")
     logger.info("[WuwaTappoUID] 数据库表结构校验通过。")
@@ -444,7 +505,12 @@ class Store:
             )
         result = await session.execute(
             update(LoginSession)
-            .where(LoginSession.id == key, LoginSession.status == row.status, deadline)
+            .where(
+                LoginSession.id == key,
+                LoginSession.status == row.status,
+                LoginSession.bound == row.bound,
+                deadline,
+            )
             .values(status=status, submission="", pending_credential="", message=message, external_result_pending=False)
             .execution_options(synchronize_session=False)
         )
@@ -542,21 +608,29 @@ class Store:
 
     @classmethod
     @with_session
-    async def delete_link(
-        cls, session: AsyncSession, owner_id: str, account_id: str, replacement: str | None
-    ) -> list[str]:
+    async def delete_link(cls, session: AsyncSession, owner_id: str, account_id: str) -> tuple[list[str], str | None]:
         account = await session.get(Account, account_id)
         if account is not None and account.sdk_owner_id == owner_id:
             account.clear_sdk()
         link = await session.get(AccountLink, (owner_id, account_id))
         if link is not None:
             await session.delete(link)
+        await session.flush()
+        replacement: str | None = None
         binding = await session.get(Binding, owner_id)
         if binding is not None and binding.account_id == account_id:
+            replacement = await session.scalar(
+                select(AccountLink.account_id)
+                .join(Account, col(Account.id) == col(AccountLink.account_id))
+                .where(AccountLink.owner_id == owner_id, AccountLink.account_id != account_id)
+                .order_by(col(AccountLink.account_id))
+                .limit(1)
+            )
             if replacement is None:
                 await session.delete(binding)
             else:
                 binding.account_id = replacement
+                session.add(binding)
         await session.flush()
         links = await session.scalar(
             select(func.count()).select_from(AccountLink).where(col(AccountLink.account_id) == account_id)
@@ -619,8 +693,8 @@ class Store:
                 head = existing_head if sep else role_prefix
                 notice.text = f"{head}本次 {count} 个 · 账号已解绑，未判定物品不标 NEW"
                 changed.append(notice.id)
-            return changed
-        return []
+            return changed, replacement
+        return [], replacement
 
     @classmethod
     @with_read_session
@@ -628,7 +702,7 @@ class Store:
         result = await session.execute(
             select(CoreUser)
             .where(col(CoreUser.user_id) == event.user_id, col(CoreUser.bot_id) == event.bot_id)
-            .order_by((col(CoreUser.group_id) == event.group_id).desc(), col(CoreUser.id).desc())
+            .order_by((col(CoreUser.group_id) == event.group_id).desc().nulls_last(), col(CoreUser.id).desc())
             .limit(1)
         )
         row = result.scalars().first()
@@ -641,12 +715,56 @@ class Store:
     @classmethod
     @with_read_session
     async def result_accounts(cls, session: AsyncSession) -> list[str]:
-        result = await session.execute(
-            select(col(ChestRecord.account_id))
+        """仅返回存在需要立刻汇总/过滤记录的账号，避免巡检每分钟对未满批活跃账号做 N+1 空查。"""
+        counts = (
+            select(
+                col(ChestRecord.account_id).label("account_id"),
+                col(ChestRecord.run_id).label("run_id"),
+                func.count().label("qty"),
+            )
             .where(col(ChestRecord.state) == "success", col(ChestRecord.notice_id) == "")
-            .distinct()
+            .group_by(col(ChestRecord.account_id), col(ChestRecord.run_id))
+            .subquery()
         )
-        return list(result.scalars().all())
+        result = await session.execute(
+            select(
+                counts.c.account_id,
+                counts.c.run_id,
+                counts.c.qty,
+                Account.token,
+                Account.token_state,
+                Account.subscribed,
+                Account.subscribe_threshold,
+                Account.subscribe_roles,
+                ChestTask.run_id,
+                ChestTask.status,
+            )
+            .outerjoin(Account, col(Account.id) == counts.c.account_id)
+            .outerjoin(ChestTask, col(ChestTask.account_id) == counts.c.account_id)
+        )
+        ready: list[str] = []
+        seen: set[str] = set()
+        for (
+            acc_id,
+            rec_run_id,
+            qty,
+            token,
+            token_state,
+            subscribed,
+            threshold,
+            roles,
+            task_run_id,
+            task_status,
+        ) in result.all():
+            if acc_id in seen:
+                continue
+            unbound = token is None or (not token and token_state == "expired")
+            inactive = task_status != "active" or task_run_id != rec_run_id
+            limit = effective_threshold(threshold or 10) if subscribed else UNSUBSCRIBED_MAX_BATCH
+            if unbound or inactive or bool(subscribed and roles) or qty >= limit:
+                seen.add(acc_id)
+                ready.append(acc_id)
+        return ready
 
     @classmethod
     @with_read_session
@@ -658,6 +776,31 @@ class Store:
             .order_by(col(Account.id))
         )
         return list(result.scalars().all())
+
+    @classmethod
+    @with_read_session
+    async def account_owners(cls, session: AsyncSession, account_id: str) -> list[str]:
+        links = await session.execute(select(col(AccountLink.owner_id)).where(AccountLink.account_id == account_id))
+        bindings = await session.execute(select(col(Binding.id)).where(Binding.account_id == account_id))
+        return list({*links.scalars().all(), *bindings.scalars().all()})
+
+    @classmethod
+    @with_session
+    async def rebind_pending_records(
+        cls, session: AsyncSession, account_id: str, old_sub_id: int, new_sub_id: int
+    ) -> None:
+        if old_sub_id == new_sub_id:
+            return
+        await session.execute(
+            update(ChestRecord)
+            .where(
+                ChestRecord.account_id == account_id,
+                ChestRecord.subscription_id == old_sub_id,
+                ChestRecord.notice_id == "",
+            )
+            .values(subscription_id=new_sub_id)
+            .execution_options(synchronize_session=False)
+        )
 
     @classmethod
     @with_read_session
@@ -883,7 +1026,9 @@ class Store:
     @classmethod
     @timed("database-write", slow=2)
     @with_session
-    async def mark_superseded(cls, session: AsyncSession, ids: list[str], reason: str = "提醒已失效") -> set[str]:
+    async def mark_superseded(
+        cls, session: AsyncSession, ids: list[str], reason: str = "提醒已失效", *, reset_reminded: bool = True
+    ) -> set[str]:
         if not ids:
             return set()
         now = time.time()
@@ -899,7 +1044,7 @@ class Store:
             row.finished_at = now
             row.last_error = reason[:160]
             session.add(row)
-            if row.account_id and row.task_run_id:
+            if reset_reminded and row.account_id and row.task_run_id:
                 affected.add((row.account_id, row.task_run_id))
         await session.flush()
         reset_accounts: set[str] = set()
@@ -957,9 +1102,38 @@ class Store:
         )
 
     @classmethod
+    @with_read_session
+    async def _orphaned_subscription_ids(
+        cls,
+        session: AsyncSession,
+        subscription_ids: list[int] | None,
+        protected_ids: Collection[int],
+        limit: int,
+    ) -> list[int]:
+        references = or_(
+            *(
+                select(model.subscription_id).where(model.subscription_id == Subscribe.id).correlate(Subscribe).exists()
+                for model in (ChestTask, ChestRecord, Notice, LoginSession)
+            )
+        )
+        query = select(Subscribe.id).where(
+            col(Subscribe.task_name).in_(["WuwaTappo宝箱", "WuwaTappo登录"]), ~references
+        )
+        if subscription_ids is not None:
+            query = query.where(col(Subscribe.id).in_(subscription_ids))
+        if protected_ids:
+            query = query.where(col(Subscribe.id).not_in(protected_ids))
+        result = await session.execute(query.order_by(col(Subscribe.id)).limit(limit))
+        return list(result.scalars().all())
+
+    @classmethod
     @with_session
-    async def cleanup_subscriptions(
-        cls, session: AsyncSession, subscription_ids: list[int] | None = None, limit: int = 100
+    async def _delete_orphaned_subscriptions(
+        cls,
+        session: AsyncSession,
+        subscription_ids: list[int] | None,
+        protected_ids: Collection[int],
+        limit: int,
     ) -> int:
         references = or_(
             *(
@@ -972,6 +1146,8 @@ class Store:
         )
         if subscription_ids is not None:
             query = query.where(col(Subscribe.id).in_(subscription_ids))
+        if protected_ids:
+            query = query.where(col(Subscribe.id).not_in(protected_ids))
         result = await session.execute(query.order_by(col(Subscribe.id)).limit(limit))
         ids = list(result.scalars().all())
         if ids:
@@ -979,6 +1155,19 @@ class Store:
                 delete(Subscribe).where(col(Subscribe.id).in_(ids)).execution_options(synchronize_session=False)
             )
         return len(ids)
+
+    @classmethod
+    async def cleanup_subscriptions(
+        cls,
+        subscription_ids: list[int] | None = None,
+        limit: int = 100,
+        *,
+        protected_ids: Collection[int] = (),
+    ) -> int:
+        # 先走只读预检，无孤儿订阅时跳过写锁，减少每分钟巡检对 SQLite 写锁的争用。
+        if not await cls._orphaned_subscription_ids(subscription_ids, protected_ids, 1):
+            return 0
+        return await cls._delete_orphaned_subscriptions(subscription_ids, protected_ids, limit)
 
     @classmethod
     @with_read_session

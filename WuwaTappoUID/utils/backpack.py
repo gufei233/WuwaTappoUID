@@ -35,7 +35,7 @@ class BagFilter:
     duplicates: bool = False
     favorites: bool = False
     unowned: bool = False
-    explicit_role: bool = False
+    explicit_roles: frozenset[str] = frozenset()
 
     @property
     def role(self) -> str:
@@ -46,7 +46,10 @@ class BagFilter:
         usage = ATLAS_USAGE if atlas else BAG_USAGE
         result = cls()
         roles: list[str] = []
-        for word in argument.split():
+        explicit_roles: set[str] = set()
+        # 折叠中点符两侧空格，兼容“创作者合作系列 · ARE”等带空格系列名。
+        compact = re.sub(r"\s*([·・•])\s*", r"\1", argument)
+        for word in compact.split():
             norm = normalize(word)
             if word in KINDS:
                 if result.kind is not None:
@@ -56,20 +59,20 @@ class BagFilter:
                 if result.rarity is not None:
                     raise WuwaError(command_hint(usage))
                 result.rarity = RARITY_ALIASES[norm]
-            elif word.startswith("系列="):
-                value = word.removeprefix("系列=").strip()
+            elif norm.startswith("系列="):
+                value = norm.removeprefix("系列=").strip()
                 if not value or result.series:
                     raise WuwaError(command_hint(usage))
                 result.series = value
-            elif word.startswith("角色="):
-                value = word.removeprefix("角色=").strip()
+            elif norm.startswith("角色="):
+                value = norm.removeprefix("角色=").strip()
                 parts = [part.strip() for part in re.split(r"[、,，]+", value) if part.strip()]
                 if not parts:
                     raise WuwaError(command_hint(usage))
                 for part in parts:
                     if part not in roles:
                         roles.append(part)
-                result.explicit_role = True
+                    explicit_roles.add(part)
             elif word == "重复":
                 if atlas:
                     raise WuwaError(command_hint("图鉴不支持按重复筛选，请发送 wt背包 重复。"))
@@ -88,7 +91,9 @@ class BagFilter:
                 if result.unowned:
                     raise WuwaError(command_hint(usage))
                 result.unowned = True
-            elif match_series_id(word) is not None and not result.series:
+            elif match_series_id(word) is not None:
+                if result.series:
+                    raise WuwaError(command_hint(usage))
                 result.series = word
             else:
                 parts = [part.strip() for part in re.split(r"[、,，]+", word) if part.strip()]
@@ -98,15 +103,18 @@ class BagFilter:
                     if part not in roles:
                         roles.append(part)
         result.roles = tuple(roles)
+        result.explicit_roles = frozenset(explicit_roles)
         return result
 
-    def format_description(self, *, series_label: str = "", role_label: str = "") -> str:
+    def format_description(self, *, series_label: str | None = None, role_label: str | None = None) -> str:
         parts = [name for name, value in KINDS.items() if value == self.kind]
         parts += [name for name, value in RARITIES.items() if value == self.rarity]
-        if series_label or self.series:
-            parts.append(series_label or f"系列={self.series}")
-        if role_label or self.roles:
-            parts.append(f"角色={role_label or self.role}")
+        series_text = (f"系列={self.series}" if self.series else "") if series_label is None else series_label
+        if series_text:
+            parts.append(series_text)
+        role_text = self.role if role_label is None else role_label
+        if role_text:
+            parts.append(f"角色={role_text}")
         if self.duplicates:
             parts.append("重复")
         if self.favorites:

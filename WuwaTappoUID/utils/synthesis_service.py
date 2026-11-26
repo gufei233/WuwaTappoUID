@@ -15,8 +15,9 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from .command_text import command_hint
 from .database import Store, SynthesisRecord, new_id
+from .diagnostics import log_exception
 from .formatting import mask_cuid
-from .schema import ApiError, MaintenanceError, OperationStopped, SynthesisResult, WuwaError
+from .schema import ApiError, AuthenticationError, MaintenanceError, OperationStopped, SynthesisResult, WuwaError
 from .synthesis import SynthesisOptions, highest_tiers, next_recipe
 
 if TYPE_CHECKING:
@@ -72,7 +73,14 @@ async def _synthesize(
         items = await service.read_bag(account)
         owned_before = {str(item.asset_id) for item in items if item.quantity > 0}
         highest = {} if options.same_level else highest_tiers(await service.api.atlas())
-        while not service.closing:
+        while True:
+            if service.closing:
+                problem = (
+                    "插件正在重新加载，本轮已停止，已确认结果保留。"
+                    if results
+                    else "插件正在重新加载，本次未开始合成，请稍后重试。"
+                )
+                break
             try:
                 recipe = next_recipe(items, highest, same_level=options.same_level, kind=options.kind)
             except WuwaError as error:
@@ -154,6 +162,19 @@ async def _synthesize(
                 break
             try:
                 items = await service.read_bag(account, fresh=True)
+            except AuthenticationError:
+                bag_current = False
+                problem = f"已保存本次合成结果，但{service.expired_message(account, binding.id)}"
+                break
+            except (DatabaseWriteTimeout, WriteGateTimeout):
+                bag_current = False
+                problem = "已保存本次合成结果，但数据库写入超时导致背包回读中断，本轮已停止。"
+                break
+            except SQLAlchemyError as db_error:
+                await service.disable_database(db_error)
+                bag_current = False
+                problem = "已保存本次合成结果，但背包回读遇到数据库故障，本轮已停止。"
+                break
             except WuwaError as error:
                 bag_current = False
                 problem = f"已保存本次合成结果，但背包回读失败：{error}。本轮已停止。"
@@ -201,8 +222,8 @@ async def _synthesize(
             f"{options.scope} · {options.mode_name} {len(results)} 次",
             owned_before,
         )
-    except Exception:
-        logger.exception("[WuwaTappoUID] 合成结果已确认，但结果图绘制失败")
+    except Exception as error:
+        log_exception("[WuwaTappoUID] 合成结果已确认，但结果图绘制失败", error)
         return [
             summary
             + "\n已获得产物：\n"

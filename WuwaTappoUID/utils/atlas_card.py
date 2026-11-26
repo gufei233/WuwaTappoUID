@@ -82,7 +82,7 @@ def composed_tile(item: AtlasItem, rarity: str) -> Image.Image:
                 tile.alpha_composite(
                     picture, ((tile.width - picture.width) // 2, s(-4) + (s(92) - picture.height) // 2)
                 )
-        except OSError as error:
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as error:
             logger.warning(
                 f"[WuwaTappoUID] 图鉴物品图无法读取（{type(error).__name__}），"
                 f"使用占位图；请发送 {command_text('更新资源')} 修复。"

@@ -107,14 +107,17 @@ def render_statistics(
     if not top:
         message = "暂无开箱记录" if not stats.total else "暂无可展示的物品详情"
         draw_text(draw, WIDTH / 2, rank_top + 70, 28, message, 18, SOFT, align="center")
+    top_max = max(1, top[0][2]) if top else 1
     for index, (name, rarity, count) in enumerate(top):
         y = rank_top + 61 + index * 50
         draw.rounded_rectangle((s(66), s(y + 2), s(112), s(y + 32)), s(15), fill=(250, 229, 194))
         draw_text(draw, 89, y + 2, 30, str(index + 1), 19, BROWN, align="center")
         draw_text(draw, 137, y, 28, ellipsize(name, 18, 530), 18, BROWN)
         draw_text(draw, 826, y, 28, f"{count:,}件", 21, BROWN, align="right")
-        bar_end = 137 + 565 * count / top[0][2]
-        draw.rounded_rectangle((s(137), s(y + 30), s(bar_end), s(y + 38)), s(4), fill=DOT_COLORS[rarity])
+        bar_end = 137 + 565 * count / top_max
+        draw.rounded_rectangle(
+            (s(137), s(y + 30), s(bar_end), s(y + 38)), s(4), fill=DOT_COLORS.get(rarity, DOT_COLORS["common"])
+        )
     draw_text(draw, WIDTH / 2, note_top, 22, coverage, 13, SOFT, align="center")
     footer(draw, footer_top)
     output = io.BytesIO()

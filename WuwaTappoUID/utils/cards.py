@@ -25,7 +25,17 @@ from .render_common import Header, Progress
 from .reply_card import TaskSnapshot, render_account, render_clicks, render_task
 from .resources import Resources
 from .role_names import match_series_id, resolve_roles, resolve_series
-from .schema import ApiError, Item, NetworkError, OpenResult, SynthesisResult, UserInfo, WuwaError
+from .schema import (
+    ApiError,
+    DataError,
+    Item,
+    NetworkError,
+    OpenResult,
+    OperationStopped,
+    SynthesisResult,
+    UserInfo,
+    WuwaError,
+)
 from .statistics import CHINA, ChestStatistics, StatisticsPeriod
 from .statistics_card import render_statistics
 
@@ -141,6 +151,17 @@ class Cards:
             if not request.users:
                 del self._avatar_requests[url]
 
+    @staticmethod
+    def _read_fresh_avatar(path: Path, max_age: float = 3600) -> bytes | None:
+        try:
+            if path.stat().st_mtime > time.time() - max_age:
+                raw = path.read_bytes()
+                path.touch()
+                return raw
+        except OSError:
+            return None
+        return None
+
     async def _avatar(self, url: str) -> bytes:
         cached = self._avatars.get(url)
         if cached is not None and cached[0] > time.time():
@@ -148,9 +169,8 @@ class Cards:
             return cached[1]
         path = self.resources.root / "avatars" / (hashlib.sha256(url.encode()).hexdigest() + ".png")
         async with self._avatar_lock:
-            if path.exists() and path.stat().st_mtime > time.time() - 3600:
-                face = await self.resources.disk(path.read_bytes)
-                await self.resources.disk(path.touch)
+            face = await self.resources.disk(self._read_fresh_avatar, path)
+            if face is not None:
                 self._cache_avatar(url, face)
                 return face
         face = await self.api.fetch_bytes(url)
@@ -215,7 +235,13 @@ class Cards:
 
     @staticmethod
     def _read_images(paths: dict[str, Path]) -> dict[str, bytes]:
-        return {key: path.read_bytes() for key, path in paths.items() if path.exists()}
+        loaded: dict[str, bytes] = {}
+        for key, path in paths.items():
+            try:
+                loaded[key] = path.read_bytes()
+            except OSError:
+                continue
+        return loaded
 
     def item_name(self, asset_id: str | int, raw: str | None = None) -> str:
         entry = self.catalog.get(str(asset_id))
@@ -272,9 +298,11 @@ class Cards:
             try:
                 async with asyncio.timeout(12):
                     face = await self.avatar(avatar_url)
+            except OperationStopped:
+                raise
             except (WuwaError, TimeoutError, OSError) as error:
                 logger.warning(f"[WuwaTappoUID] 聊天头像暂不可用：{type(error).__name__}")
-        info = UserInfo.model_validate_json(account.info) if account.info else None
+        info = UserInfo.parse_saved(account.info)
         uid = str(info.player_id) if info and info.player_id else ""
         return Header(nickname=nickname, uid=uid if uid != "0" else "", available=available, avatar=face)
 
@@ -344,6 +372,8 @@ class Cards:
             return None
         try:
             raw = await self.resources.character_head(info.character)
+        except OperationStopped:
+            raise
         except (WuwaError, OSError) as error:
             if isinstance(error, (ApiError, NetworkError)):
                 detail = error.details
@@ -361,7 +391,9 @@ class Cards:
         task: ChestTask | None,
         event: Event,
     ) -> bytes:
-        info = UserInfo.model_validate_json(account.info)
+        info = UserInfo.parse_saved(account.info)
+        if info is None:
+            raise DataError("账号快照暂不可用，请重试。")
         label = account.subscription_text
         snapshot = self.task_snapshot(task, label) if task is not None else None
         profile = await self.header(account, None, event)
@@ -384,7 +416,9 @@ class Cards:
         requested: int | None = None,
         delta: int = 0,
     ) -> bytes:
-        info = UserInfo.model_validate_json(account.info)
+        info = UserInfo.parse_saved(account.info)
+        if info is None:
+            raise DataError("账号快照暂不可用，请重试。")
         profile = await self.header(account, None, event)
         return await render_in_thread(
             render_clicks,
@@ -500,10 +534,14 @@ class Cards:
         role_tokens = list(filters.roles)
         if filters.series:
             series_id, series_label = resolve_series(filters.series, series_table)
-        elif not filters.explicit_role:
+        else:
             remaining: list[str] = []
             for token in role_tokens:
-                if series_id is None and match_series_id(token, series_table) is not None:
+                if (
+                    token not in filters.explicit_roles
+                    and series_id is None
+                    and match_series_id(token, series_table) is not None
+                ):
                     series_id, series_label = resolve_series(token, series_table)
                 else:
                     remaining.append(token)
@@ -568,8 +606,8 @@ class Cards:
         selected = self.filter_bag(items, filters, roles, series)
         if description and not selected:
             raise WuwaError(f"没有符合条件的背包物品：{description}。")
-        info = UserInfo.model_validate_json(account.info)
-        header = await self.header(account, info.remaining, event)
+        info = UserInfo.parse_saved(account.info)
+        header = await self.header(account, info.remaining if info is not None else None, event)
         # 数量跟随筛选范围：稀有度、角色、系列限定三类进度和各稀有度的总数，分类再限定右上角的已收集；
         # “重复”与“收藏”只决定显示哪些格子，不改变收集口径。
         progress = self.progress(items, filters.rarity, roles, series)
@@ -584,45 +622,52 @@ class Cards:
         images = []
         for kind, entries in groups.items():
             async with self.resources.raw_cache_lock:
-                cards = [
-                    AtlasItem(card.name, card.rarity, card.image, item.quantity, bool(item.is_collect))
-                    for item, card in zip(entries, await self.item_cards(entries, lazy=True), strict=True)
-                ]
-                cards.sort(
-                    key=lambda card: (
-                        ATLAS_RARITIES.index(card.rarity) if card.rarity in ATLAS_RARITIES else 4,
-                        not card.collected,
-                        card.name,
-                    )
+                loaded_cards = await self.item_cards(entries, lazy=True)
+            cards = [
+                AtlasItem(
+                    card.name,
+                    card.rarity if card.rarity in ATLAS_RARITIES else "common",
+                    card.image,
+                    item.quantity,
+                    bool(item.is_collect),
                 )
-                rarity_groups = [
-                    AtlasGroup(
-                        rarity,
-                        selection,
-                        len(selection),
-                        self.catalog_count(kind, rarity, roles, series),
-                    )
-                    for rarity in ATLAS_RARITIES
-                    if (selection := [card for card in cards if card.rarity == rarity])
-                ]
-                duplicates = sum(card.quantity - 1 for card in cards)
-                note = f"共 {len(cards)} 项    重复 {duplicates} 项"
-                if description:
-                    note = f"筛选：{description}    {note}"
-                images.append(
-                    await self.draw_atlas(
-                        header,
-                        f"背包 · {KINDS.get(kind, kind or '其他')}",
-                        rarity_groups,
-                        progress,
-                        note,
-                    )
+                for item, card in zip(entries, loaded_cards, strict=True)
+            ]
+            cards.sort(
+                key=lambda card: (
+                    ATLAS_RARITIES.index(card.rarity),
+                    not card.collected,
+                    card.name,
                 )
+            )
+            rarity_groups = [
+                AtlasGroup(
+                    rarity,
+                    selection,
+                    len(selection),
+                    self.catalog_count(kind, rarity, roles, series),
+                )
+                for rarity in ATLAS_RARITIES
+                if (selection := [card for card in cards if card.rarity == rarity])
+            ]
+            duplicates = sum(card.quantity - 1 for card in cards)
+            note = f"共 {len(cards)} 项    重复 {duplicates} 项"
+            if description:
+                note = f"筛选：{description}    {note}"
+            images.append(
+                await self.draw_atlas(
+                    header,
+                    f"背包 · {KINDS.get(kind, kind or '其他')}",
+                    rarity_groups,
+                    progress,
+                    note,
+                )
+            )
         return images
 
     async def redeemed(self, account: Account, items: list[Item], event: Event) -> list[bytes]:
-        info = UserInfo.model_validate_json(account.info)
-        info_header = await self.header(account, info.remaining, event)
+        info = UserInfo.parse_saved(account.info)
+        info_header = await self.header(account, info.remaining if info is not None else None, event)
         cards = await self.item_cards(items)
         for card, item in zip(cards, items, strict=True):
             card.quantity = item.quantity
@@ -667,8 +712,8 @@ class Cards:
         total_in_scope = sum(row.total for row in counted)
         if description and total_in_scope == 0:
             raise WuwaError(f"图鉴中没有符合条件的条目：{description}。")
-        info = UserInfo.model_validate_json(account.info)
-        header = await self.header(account, info.remaining, event)
+        info = UserInfo.parse_saved(account.info)
+        header = await self.header(account, info.remaining if info is not None else None, event)
         header.available = None
         header.collected = (sum(row.owned for row in counted), total_in_scope)
         candidate_kinds = list(KINDS) if filters.kind is None else [filters.kind]
@@ -716,39 +761,39 @@ class Cards:
             loaded = await self.item_cards(
                 [Item(asset_id=entry.asset, asset_type=kind, rarity=entry.rarity) for entry in entries], lazy=True
             )
-            groups = []
-            missing_total = 0
-            for rarity in ATLAS_RARITIES:
-                scoped = [
-                    AtlasItem(
-                        card.name,
-                        rarity,
-                        card.image,
-                        quantities.get(str(entry.asset), 0),
-                        str(entry.asset) in collected_ids,
-                    )
-                    for entry, card in zip(entries, loaded, strict=True)
-                    if card.rarity == rarity
-                ]
-                if not scoped:
-                    continue
-                owned_count = sum(card.quantity > 0 for card in scoped)
-                total_count = len(scoped)
-                visible = [card for card in scoped if card.quantity == 0] if active.unowned else scoped
-                if not visible:
-                    continue
-                # 对齐官方图鉴排序：已拥有在前，已收藏优先，再按名称稳定排列。
-                visible.sort(key=lambda card: (card.quantity == 0, not card.collected, card.name))
-                missing_total += sum(card.quantity == 0 for card in visible)
-                groups.append(AtlasGroup(rarity, visible, owned_count, total_count))
-            if active.unowned and not groups:
-                return None
-            notes = []
-            if description:
-                notes.append(f"筛选：{description}")
-            if active.unowned:
-                notes.append(f"待收集 {missing_total} 项")
-            return await self.draw_atlas(header, f"图鉴 · {KINDS[kind]}", groups, progress, "    ".join(notes))
+        groups = []
+        missing_total = 0
+        for rarity in ATLAS_RARITIES:
+            scoped = [
+                AtlasItem(
+                    card.name,
+                    rarity,
+                    card.image,
+                    quantities.get(str(entry.asset), 0),
+                    str(entry.asset) in collected_ids,
+                )
+                for entry, card in zip(entries, loaded, strict=True)
+                if (card.rarity if card.rarity in ATLAS_RARITIES else "common") == rarity
+            ]
+            if not scoped:
+                continue
+            owned_count = sum(card.quantity > 0 for card in scoped)
+            total_count = len(scoped)
+            visible = [card for card in scoped if card.quantity == 0] if active.unowned else scoped
+            if not visible:
+                continue
+            # 对齐官方图鉴排序：已拥有在前，已收藏优先，再按名称稳定排列。
+            visible.sort(key=lambda card: (card.quantity == 0, not card.collected, card.name))
+            missing_total += sum(card.quantity == 0 for card in visible)
+            groups.append(AtlasGroup(rarity, visible, owned_count, total_count))
+        if active.unowned and not groups:
+            return None
+        notes = []
+        if description:
+            notes.append(f"筛选：{description}")
+        if active.unowned:
+            notes.append(f"待收集 {missing_total} 项")
+        return await self.draw_atlas(header, f"图鉴 · {KINDS[kind]}", groups, progress, "    ".join(notes))
 
     async def synthesis(
         self,
@@ -759,8 +804,10 @@ class Cards:
         note: str,
         owned_before: set[str],
     ) -> list[bytes]:
-        info = UserInfo.model_validate_json(account.info)
-        header = await self.header(account, info.remaining, event)
+        if not results:
+            return []
+        info = UserInfo.parse_saved(account.info)
+        header = await self.header(account, info.remaining if info is not None else None, event)
         cards = await self.item_cards(
             [
                 Item(asset_id=r.asset_id, asset_name=r.asset_name, asset_type=r.asset_type, rarity=r.rarity_type)
@@ -772,14 +819,14 @@ class Cards:
             key = str(result.asset_id)
             card.fresh = key not in seen
             seen.add(key)
-        pages = (len(cards) + 39) // 40
+        pages = (len(cards) + RESULT_PAGE_SIZE - 1) // RESULT_PAGE_SIZE
         progress = self.progress(items) if items is not None else None
         return [
             await self.draw(
                 header,
                 "合成结果",
-                cards[i * 40 : (i + 1) * 40],
-                f"{note} · 第 {i + 1}/{pages} 页",
+                cards[i * RESULT_PAGE_SIZE : (i + 1) * RESULT_PAGE_SIZE],
+                f"{note} · 第 {i + 1}/{pages} 页" if pages > 1 else note,
                 progress,
             )
             for i in range(pages)

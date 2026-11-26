@@ -32,12 +32,15 @@ class RenderConfig:
 
     @classmethod
     def capture(cls) -> "RenderConfig":
-        return cls(
-            bot_name(),
-            settings.get_config("max_click_increment").data,
-            settings.get_config("chest_task_hours").data,
-            command_prefix(),
+        raw_click = settings.get_config("max_click_increment").data
+        raw_hours = settings.get_config("chest_task_hours").data
+        click_limit = (
+            raw_click if isinstance(raw_click, int) and not isinstance(raw_click, bool) and raw_click > 0 else 1_000_000
         )
+        task_hours = (
+            raw_hours if isinstance(raw_hours, int) and not isinstance(raw_hours, bool) and raw_hours > 0 else 24
+        )
+        return cls(bot_name(), click_limit, task_hours, command_prefix())
 
 
 current_config: ContextVar[RenderConfig | None] = ContextVar("wt_render_config", default=None)

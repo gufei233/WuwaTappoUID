@@ -7,8 +7,10 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import ParamSpec, TypeVar
+from uuid import uuid4
 
 from gsuid_core.logger import logger
+from PIL import Image
 from pydantic import BaseModel, ValidationError
 
 from .api import JSON, Download, WuwaAPI, parse
@@ -109,12 +111,12 @@ class Resources:
         self.catalog = await self._load_cache(self.catalog_path, Catalog)
 
     @staticmethod
-    def _read_cache(path: Path, model: type[CacheModel]) -> CacheModel:
+    def _read_cache(path: Path, model: type[CacheModel]) -> CacheModel | None:
+        if not path.exists():
+            return None
         return model.model_validate_json(path.read_bytes())
 
     async def _load_cache(self, path: Path, model: type[CacheModel]) -> CacheModel | None:
-        if not path.exists():
-            return None
         try:
             return await self.disk(self._read_cache, path, model)
         except (OSError, ValidationError):
@@ -190,7 +192,8 @@ class Resources:
 
     async def _json_file(self, url: str, path: Path, force: bool) -> Download:
         headers = self.state.headers.get(url, CacheHeaders())
-        use_cache = not force and path.exists() and self.state.sources.get(path.name) == url
+        exists = await self.disk(path.exists) if not force else False
+        use_cache = not force and exists and self.state.sources.get(path.name) == url
         response = await self.api.download(
             url,
             etag=headers.etag if use_cache else "",
@@ -199,6 +202,23 @@ class Resources:
         if response.not_modified:
             response.body = await self.disk(path.read_bytes)
         return response
+
+    async def _fetch_validated_json(
+        self, url: str, path: Path, force: bool, model: type[CacheModel]
+    ) -> tuple[Download, CacheModel]:
+        response = await self._json_file(url, path, force)
+        try:
+            parsed = parse(model, JSON.validate_json(response.body))
+        except (DataError, ValidationError, OSError):
+            if not response.not_modified:
+                raise
+            # 本地缓存损坏但远端返回 304 时，清理缓存头和坏文件后强制重拉一次，避免永久死锁。
+            self.state.headers.pop(url, None)
+            self.state.sources.pop(path.name, None)
+            await self.disk(path.unlink, True)
+            response = await self._json_file(url, path, True)
+            parsed = parse(model, JSON.validate_json(response.body))
+        return response, parsed
 
     async def _commit_json(self, url: str, path: Path, response: Download) -> None:
         if not response.not_modified:
@@ -210,7 +230,8 @@ class Resources:
         self._needs_retry = True
         problems = []
         messages = []
-        updated = skipped = failed = deferred = 0
+        meta_changed = False
+        updated = skipped = failed = deferred = cooldown = permanent_failed = 0
         host = self.assets_host
         try:
             activity = parse(Activity, await self.api.request("/api/common/activity-config", "GET"))
@@ -222,18 +243,19 @@ class Resources:
         try:
             config_url = host + "/app/json-host/dict_host.json"
             config_path = self.root / "dict_host.json"
-            response = await self._json_file(config_url, config_path, force)
-            config = parse(DictHost, JSON.validate_json(response.body))
+            response, config = await self._fetch_validated_json(config_url, config_path, force, DictHost)
             if "zh" not in config.url:
                 raise DataError("字典地址配置缺少中文地址。")
             await self._commit_json(config_url, config_path, response)
             url = config.url["zh"]
-            response = await self._json_file(url, self.path, force or self.dictionary is None)
-            fresh = parse(Dictionary, JSON.validate_json(response.body))
+            response, fresh = await self._fetch_validated_json(
+                url, self.path, force or self.dictionary is None, Dictionary
+            )
             if not fresh.character:
                 raise DataError("远端中文角色字典为空。")
             await self._commit_json(url, self.path, response)
             self.dictionary = fresh
+            meta_changed = meta_changed or not response.not_modified
             messages.append("中文名称未变化。" if response.not_modified else "中文名称资源已更新。")
         except (MaintenanceError, OperationStopped):
             raise
@@ -241,17 +263,18 @@ class Resources:
             problems.append(self._error("中文名称更新", error))
         try:
             config_url = host + "/app/json-host/appearance_asset_host.json"
-            response = await self._json_file(config_url, self.manifest_host_path, force)
-            config = parse(AssetHost, JSON.validate_json(response.body))
+            response, config = await self._fetch_validated_json(config_url, self.manifest_host_path, force, AssetHost)
             await self._commit_json(config_url, self.manifest_host_path, response)
             url = config.url
-            response = await self._json_file(url, self.manifest_path, force or self.manifest is None)
-            fresh_manifest = parse(AssetManifest, JSON.validate_json(response.body))
+            response, fresh_manifest = await self._fetch_validated_json(
+                url, self.manifest_path, force or self.manifest is None, AssetManifest
+            )
             if not fresh_manifest.images():
                 raise DataError("远端物品图清单为空。")
             await self._commit_json(url, self.manifest_path, response)
             self.manifest = fresh_manifest
             self.state.assets_host = host
+            meta_changed = meta_changed or not response.not_modified
             messages.append(
                 f"物品图清单{'未变化' if response.not_modified else '已更新'}（{len(fresh_manifest.images())} 项）。"
             )
@@ -282,6 +305,8 @@ class Resources:
                 if not items:
                     raise DataError("远端图鉴为空，保留原图鉴目录。")
                 catalog = Catalog(items=items)
+                if self.catalog is None or self.catalog.items != catalog.items:
+                    meta_changed = True
                 await self.disk(self._write_file, self.catalog_path, catalog.model_dump_json().encode())
                 self.catalog = catalog
                 messages.append(f"图鉴目录已同步（{len(items)} 项）。")
@@ -314,7 +339,17 @@ class Resources:
         self._needs_retry = bool(problems)
         self.revision += 1
         mode = "强制资源更新" if force else "资源增量更新"
-        if compact_log and not force and not problems and updated == 0 and failed == 0 and deferred == 0:
+        if (
+            compact_log
+            and not force
+            and not problems
+            and not meta_changed
+            and updated == 0
+            and failed == 0
+            and deferred == 0
+            and cooldown == 0
+            and permanent_failed == 0
+        ):
             count = len(self.catalog.items) if self.catalog is not None else 0
             return f"资源增量检查完成：名称与图鉴目录无变化（{count} 项），本地图片跳过 {skipped} 张。"
         separator = " " if compact_log else "\n"
@@ -355,14 +390,12 @@ class Resources:
                 path = self._raw_path(url)
                 try:
                     damaged = False
-                    if not force and path.exists() and path.stat().st_size:
-                        try:
-                            await self.disk(self._verify_file, path)
-                        except DataError:
-                            damaged = True
-                        else:
+                    if not force:
+                        status = await self.disk(self._check_local_image, path)
+                        if status == "ok":
                             self.state.failed_urls.pop(url, None)
                             return "skipped"
+                        damaged = status == "damaged"
                     if not force and url in self.state.failed_urls:
                         entry = self.state.failed_urls[url]
                         if entry.permanent:
@@ -402,7 +435,15 @@ class Resources:
                         logger.warning("[WuwaTappoUID] 资源站连续失败达到上限，本轮剩余图片等待后续补齐。")
                     return "failed"
 
-        results = await asyncio.gather(*(sync(url) for url in urls))
+        tasks = [asyncio.create_task(sync(url)) for url in urls]
+        try:
+            results = await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
         return (
             results.count("updated") + results.count("repaired"),
             results.count("skipped"),
@@ -414,28 +455,40 @@ class Resources:
         )
 
     @staticmethod
-    def _verify_file(path: Path) -> None:
-        # 文件读写错误向外传播，只有图片内容错误才进入局部修复。
-        Resources._verify_image(path.read_bytes())
+    def _check_local_image(path: Path) -> str:
+        """线程内原子检查本地图片：missing / damaged / ok。"""
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            return "missing"
+        if not raw:
+            return "damaged"
+        try:
+            Resources._verify_image(raw)
+        except DataError:
+            return "damaged"
+        return "ok"
 
     @staticmethod
     def _verify_image(raw: bytes) -> None:
         from io import BytesIO
 
-        from PIL import Image
-
         try:
             with Image.open(BytesIO(raw)) as image:
                 image.verify()
-        except (OSError, ValueError, SyntaxError):
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
             raise DataError("远端物品图无法解析。") from None
 
     @staticmethod
     def _write_file(path: Path, data: bytes) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        temp = path.with_suffix(".tmp")
-        temp.write_bytes(data)
-        temp.replace(path)
+        temp = path.with_name(f".{path.name}.{uuid4().hex[:8]}.tmp")
+        try:
+            temp.write_bytes(data)
+            temp.replace(path)
+        except BaseException:
+            temp.unlink(missing_ok=True)
+            raise
 
     def _character_entry(self, character: DesktopCharacter) -> AssetEntry:
         manifest = self.manifest
@@ -467,18 +520,25 @@ class Resources:
         async with self.raw_cache_lock:
             return await self._character_head(character)
 
+    @staticmethod
+    def _read_optional(path: Path) -> bytes | None:
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            return None
+
     async def _character_head(self, character: DesktopCharacter) -> bytes:
         """只读本地头像；缺少 head1 时复用按 ID 或素材文件名匹配的本地主图。"""
         entry = self._character_entry(character)
         images = ([entry.head1.url] if entry.head1 is not None else []) + [entry.url]
         for relative in images:
             path = self._raw_path(self._image_url(relative))
-            if path.exists():
-                raw = await self.disk(path.read_bytes)
+            raw = await self.disk(self._read_optional, path)
+            if raw is not None:
                 try:
                     await self.disk(self._verify_image, raw)
                 except DataError:
-                    await self.disk(path.unlink)
+                    await self.disk(path.unlink, True)
                     logger.warning("[WuwaTappoUID] 本地头像缓存损坏，资源更新时重新下载。")
                 else:
                     return raw
@@ -494,22 +554,27 @@ class Resources:
                 if not relative:
                     return None
                 path = self._raw_path(self._image_url(relative))
-                if not path.exists():
+                raw = await self.disk(self._read_optional, path)
+                if not raw:
                     return None
-                raw = await self.disk(path.read_bytes)
             # 内容参与缓存键，强制覆盖同一个 URL 后也会重新绘制通知图。
             config = RenderConfig.capture()
             key = hashlib.sha256(raw + rarity.encode() + b"footer-v1" + config.bot_name.encode()).hexdigest()
             cached = self.image_dir / f"{key}.png"
             async with self.image_cache_lock:
-                if cached.exists():
-                    tile = await self.disk(cached.read_bytes)
-                    await self.disk(cached.touch)
-                    return tile
+                tile = await self.disk(self._read_optional, cached)
+                if tile:
+                    try:
+                        await self.disk(self._verify_image, tile)
+                    except DataError:
+                        await self.disk(cached.unlink, True)
+                    else:
+                        await self.disk(cached.touch)
+                        return tile
                 tile = await render_in_thread(render_tile, raw, rarity, config=config)
                 await self.disk(self._write_file, cached, tile)
                 return tile
-        except (OSError, ValueError):
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
             logger.warning("[WuwaTappoUID] 本地物品图无法读取或绘制，本条只发文字；可强制更新资源修复。")
             return None
 

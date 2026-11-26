@@ -102,7 +102,8 @@ class HistoryArchive:
                 summary.quantity += 1
                 summary.clicks += clicks
                 summary.first_at = min(summary.first_at, record.created_at)
-                summary.result = record.result
+                if not summary.result or (item is not None and item.asset_name):
+                    summary.result = record.result
                 session.add(summary)
         # 写入汇总后再删除这批明细；失败或中断时整个事务回滚。
         await session.flush()
@@ -116,40 +117,101 @@ class HistoryArchive:
 
     @classmethod
     @with_session
-    async def cleanup_batch(cls, session: AsyncSession, cutoff: float, daily_cutoff: float) -> int:
-        referenced = select(ChestRecord.id).where(ChestRecord.notice_id == Notice.id).correlate(Notice).exists()
-        result = await session.execute(
-            select(Notice)
-            .where(
-                col(Notice.delivery_state).in_(["submitted", "unroutable", "superseded"]),
-                Notice.finished_at < cutoff,
-                ~referenced,
+    async def cleanup_batch(
+        cls,
+        session: AsyncSession,
+        cutoff: float,
+        daily_cutoff: float,
+        stale_cutoff: float | None = None,
+    ) -> int:
+        stale = cutoff if stale_cutoff is None else stale_cutoff
+        removed = 0
+        # 保留 30 天供排查后自动清理已隔离异常开箱流水，释放关联通知和订阅。
+        quarantined = list(
+            (
+                await session.execute(
+                    select(ChestRecord)
+                    .where(ChestRecord.archive_error != "", ChestRecord.created_at < stale)
+                    .order_by(col(ChestRecord.created_at), col(ChestRecord.id))
+                    .limit(BATCH_SIZE)
+                )
             )
-            .order_by(col(Notice.finished_at), col(Notice.id))
-            .limit(BATCH_SIZE)
+            .scalars()
+            .all()
         )
-        notices = list(result.scalars().all())
-        for notice in notices:
-            await session.delete(notice)
-        result = await session.execute(
-            select(SynthesisRecord)
-            .where(SynthesisRecord.created_at < cutoff, col(SynthesisRecord.state).in_(["success", "rejected"]))
-            .order_by(col(SynthesisRecord.created_at), col(SynthesisRecord.id))
-            .limit(BATCH_SIZE - len(notices))
-        )
-        synthesis = list(result.scalars().all())
-        for record in synthesis:
+        for record in quarantined:
             await session.delete(record)
-        result = await session.execute(
-            select(ChestSummary)
-            .where(ChestSummary.day > 0, ChestSummary.day < daily_cutoff)
-            .order_by(col(ChestSummary.day))
-            .limit(BATCH_SIZE - len(notices) - len(synthesis))
-        )
-        daily = list(result.scalars().all())
-        for summary in daily:
-            await session.delete(summary)
-        return len(notices) + len(synthesis) + len(daily)
+        if quarantined:
+            await session.flush()
+            removed += len(quarantined)
+        remaining = BATCH_SIZE - removed
+        if remaining > 0:
+            referenced = select(ChestRecord.id).where(ChestRecord.notice_id == Notice.id).correlate(Notice).exists()
+            notices = list(
+                (
+                    await session.execute(
+                        select(Notice)
+                        .where(
+                            col(Notice.delivery_state).in_(["submitted", "unroutable", "superseded"]),
+                            Notice.finished_at < cutoff,
+                            ~referenced,
+                        )
+                        .order_by(col(Notice.finished_at), col(Notice.id))
+                        .limit(remaining)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for notice in notices:
+                await session.delete(notice)
+            removed += len(notices)
+            remaining -= len(notices)
+        if remaining > 0:
+            synthesis = list(
+                (
+                    await session.execute(
+                        select(SynthesisRecord)
+                        .where(
+                            or_(
+                                and_(
+                                    SynthesisRecord.created_at < cutoff,
+                                    col(SynthesisRecord.state).in_(["success", "rejected"]),
+                                ),
+                                and_(
+                                    SynthesisRecord.created_at < stale,
+                                    col(SynthesisRecord.state).in_(["sending", "uncertain"]),
+                                ),
+                            )
+                        )
+                        .order_by(col(SynthesisRecord.created_at), col(SynthesisRecord.id))
+                        .limit(remaining)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for record in synthesis:
+                await session.delete(record)
+            removed += len(synthesis)
+            remaining -= len(synthesis)
+        if remaining > 0:
+            daily = list(
+                (
+                    await session.execute(
+                        select(ChestSummary)
+                        .where(ChestSummary.day > 0, ChestSummary.day < daily_cutoff)
+                        .order_by(col(ChestSummary.day))
+                        .limit(remaining)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for summary in daily:
+                await session.delete(summary)
+            removed += len(daily)
+        return removed
 
     @classmethod
     @with_read_session
@@ -261,11 +323,21 @@ class HistoryArchive:
         )
         if row is None:
             return False, ""
-        # 将尚未通知的陈旧成功流水转为 legacy，保留给后续归档计入累计统计后再删明细。
+        # 将尚未通知的陈旧成功流水转为 legacy，保留给后续归档计入累计统计后再删明细；已隔离坏记录随账号一并清理。
         await session.execute(
             update(ChestRecord)
             .where(ChestRecord.account_id == account_id, ChestRecord.state == "success", ChestRecord.notice_id == "")
             .values(notice_id="legacy")
+            .execution_options(synchronize_session=False)
+        )
+        await session.execute(
+            delete(ChestRecord)
+            .where(ChestRecord.account_id == account_id, ChestRecord.archive_error != "")
+            .execution_options(synchronize_session=False)
+        )
+        await session.execute(
+            delete(SynthesisRecord)
+            .where(SynthesisRecord.account_id == account_id)
             .execution_options(synchronize_session=False)
         )
         task = await session.get(ChestTask, account_id)
@@ -293,6 +365,7 @@ class HistoryArchive:
                 continue
             replacement = await session.scalar(
                 select(AccountLink.account_id)
+                .join(Account, col(Account.id) == col(AccountLink.account_id))
                 .where(AccountLink.owner_id == owner_id, AccountLink.account_id != account_id)
                 .order_by(col(AccountLink.account_id))
                 .limit(1)

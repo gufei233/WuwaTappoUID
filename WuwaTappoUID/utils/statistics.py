@@ -72,6 +72,8 @@ class ChestStatistics:
         items: dict[str, OpenResult] = {}
         total = missing = invalid = clicks = 0
         for payload, count, consumed in groups:
+            if count <= 0:
+                continue
             total += count
             if not payload:
                 missing += count
@@ -86,6 +88,7 @@ class ChestStatistics:
             clicks += result.click_consume * count if consumed is None else consumed
             key = str(result.asset_id)
             quantities[key] += count
-            items[key] = result
+            if key not in items or (result.asset_name and not items[key].asset_name):
+                items[key] = result
         top = [(items[key], count) for key, count in quantities.most_common(5)]
         return cls(total, missing, invalid, counts, clicks, top)

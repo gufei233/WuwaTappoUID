@@ -38,6 +38,7 @@ SERIES_ALIASES: dict[str, str] = {
     "像素系列": "1005",
     "miratsu": "1006",
     "miratsu系列": "1006",
+    "创作者合作系列·miratsu": "1006",
     "服饰": "1007",
     "服饰系列": "1007",
     "时装": "1007",
@@ -46,12 +47,13 @@ SERIES_ALIASES: dict[str, str] = {
 
 
 def normalize(name: str) -> str:
-    return unicodedata.normalize("NFKC", name).strip().casefold()
+    text = unicodedata.normalize("NFKC", name).strip().casefold()
+    # 统一中文中点、日文片假名中点（如“陆・赫斯”）与圆点，避免输入法差异导致匹配失败。
+    return re.sub(r"\s*[·・•]\s*", "·", text)
 
 
 def _normalize_series(name: str) -> str:
-    compact = re.sub(r"\s*[·・]\s*", "·", normalize(name))
-    return re.sub(r"\s+", "", compact)
+    return re.sub(r"\s+", "", normalize(name))
 
 
 def match_series_id(name: str, series_table: dict[str, str] | None = None) -> str | None:
@@ -62,13 +64,13 @@ def match_series_id(name: str, series_table: dict[str, str] | None = None) -> st
     if alias is not None and (series_table is None or alias in series_table):
         return alias
     if series_table is None:
-        return alias
-    if name.strip() in series_table:
-        return name.strip()
+        return None
+    if key in series_table:
+        return key
     for series_id, label in series_table.items():
         norm_label = _normalize_series(label)
         short = norm_label.removesuffix("系列")
-        if key in (norm_label, short) and key:
+        if key in (norm_label, short):
             return str(series_id)
     return None
 
@@ -77,10 +79,10 @@ def resolve_series(name: str, series_table: dict[str, str]) -> tuple[str, str]:
     matched = match_series_id(name, series_table)
     if matched is not None:
         label = series_table.get(matched, name.strip())
-        if label and not label.endswith("系列") and "系列" not in label:
+        if label and "系列" not in label:
             label = f"{label}系列"
         return matched, label
-    options = " / ".join(dict.fromkeys(series_table.values()))
+    options = " / ".join(dict.fromkeys(re.sub(r"\s*[·・•]\s*", "·", label) for label in series_table.values()))
     raise WuwaError(f"未找到系列「{name}」。可选系列：{options}。")
 
 

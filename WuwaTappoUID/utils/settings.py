@@ -66,11 +66,20 @@ settings = StringConfig(
 )
 
 
-def positive_int(key: str) -> int:
+MAX_CLICK_INCREMENT_LIMIT = 100_000_000
+MAX_CHEST_TASK_HOURS = 720
+MAX_RECORD_RETENTION_DAYS = 365
+MAX_RETRY_LIMIT = 10
+
+
+def positive_int(key: str, *, maximum: int | None = None) -> int:
     config = settings.get_config(key)
-    if config.data < 1:
+    value = config.data
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise WuwaError(f"后台插件配置“{config.title}”须为正整数，请主人修改后重试。")
-    return config.data
+    if maximum is not None and value > maximum:
+        raise WuwaError(f"后台插件配置“{config.title}”须为 1～{maximum:,} 的整数，请主人修改后重试。")
+    return value
 
 
 def bot_name() -> str:
@@ -78,19 +87,22 @@ def bot_name() -> str:
 
 
 def max_click_increment() -> int:
-    return positive_int("max_click_increment")
+    return positive_int("max_click_increment", maximum=MAX_CLICK_INCREMENT_LIMIT)
 
 
 def chest_task_hours() -> int:
-    return positive_int("chest_task_hours")
+    return positive_int("chest_task_hours", maximum=MAX_CHEST_TASK_HOURS)
 
 
 def record_retention_days() -> int:
-    return positive_int("record_retention_days")
+    return positive_int("record_retention_days", maximum=MAX_RECORD_RETENTION_DAYS)
 
 
 def retry_limit() -> int:
-    return max(1, settings.get_config("retry_limit").data)
+    value = settings.get_config("retry_limit").data
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 3
+    return min(MAX_RETRY_LIMIT, max(1, value))
 
 
 def master_alerts_enabled() -> bool:

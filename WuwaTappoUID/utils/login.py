@@ -5,7 +5,6 @@ import hashlib
 import json
 import secrets
 import time
-import traceback
 from collections.abc import Awaitable, Callable
 from typing import Literal, ParamSpec, TypeVar
 from urllib.parse import urlsplit
@@ -15,13 +14,13 @@ from gsuid_core.logger import logger
 from gsuid_core.models import Event
 from gsuid_core.utils.database.base_models import DatabaseWriteTimeout
 from gsuid_core.utils.database.write_gate import WriteGateTimeout
-from pydantic import BaseModel, Field, JsonValue
+from pydantic import BaseModel, Field, JsonValue, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
 from . import login_remote
 from .command_text import command_hint
 from .database import LoginSession, Store
-from .diagnostics import measure
+from .diagnostics import log_exception, measure
 from .formatting import mask_cuid
 from .login_card import render_login
 from .login_store import LoginStore, PendingCredential
@@ -64,7 +63,6 @@ class PendingLoginCheckpoint(BaseModel):
     cuid: str
     phase: Literal["token", "verify", "bind", "outcome"] = "token"
     expected_digest: str = ""
-    old_token: str = Field(default="", repr=False)
     token: str = Field(default="", repr=False)
     sdk: SdkLogin | None = Field(default=None, repr=False)
     sdk_expires_at: float = 0
@@ -75,6 +73,7 @@ class PendingLoginCheckpoint(BaseModel):
     message: str = ""
     result: str = "{}"
     notice_text: str = ""
+    attempt_nonce: str = Field(default_factory=lambda: secrets.token_hex(6))
     attempts: int = 0
     retry_after: float = 0
 
@@ -154,11 +153,7 @@ class LoginManager:
                     return
                 except Exception as error:
                     if self.service.failures.attempts("login-worker:" + key) == 0:
-                        frames = "".join(traceback.format_tb(error.__traceback__))
-                        logger.error(
-                            f"[WuwaTappoUID] 登录工作 {key[:8]} 异常：{type(error).__name__}\n{frames}",
-                            exc_info=False,
-                        )
+                        log_exception(f"[WuwaTappoUID] 登录工作 {key[:8]} 异常", error)
                     checkpoint = self._checkpoints.get(key)
                     failure = await self.service.failures.fail(
                         "login-worker:" + key,
@@ -230,8 +225,12 @@ class LoginManager:
         address = urlsplit(base)
         # 主机名解析成 http/https 说明协议写错了，例如 http:/host、https//host
         if (
-            address.scheme not in ("http", "https")
-            or not address.netloc
+            not base
+            or any(ch.isspace() for ch in base)
+            or address.scheme not in ("http", "https")
+            or not address.hostname
+            or address.username
+            or address.password
             or address.hostname in ("http", "https")
             or address.query
             or address.fragment
@@ -253,6 +252,8 @@ class LoginManager:
                 remote = await self.network(login_remote.create, self.service.api, base, event.bot_id, event.user_id)
                 state = remote.state
             key = session_key(state)
+            if remote is not None and await Store.login_session(key) is not None:
+                raise DataError("外置登录服务返回了重复会话标识，请稍后重试。")
             async with self.service.subscription(event, "WuwaTappo登录", key) as subscription_id:
                 row = LoginSession(
                     id=key,
@@ -279,9 +280,11 @@ class LoginManager:
                     old.submission = ""
                     old.pending_credential = ""
                     old.external_synced = True
+                    old.external_state = ""
                     old.external_poll_token = ""
                     old.external_result_pending = False
                     self._remote_retries.pop(old.id, None)
+                    await self._reset_session_failures(old.id)
                     to_revoke.append(old)
                 await Store.save(*to_revoke, row)
                 for old in opened:
@@ -297,8 +300,8 @@ class LoginManager:
             return [text]
         try:
             card = await render_in_thread(render_login, url)
-        except Exception:
-            logger.exception("[WuwaTappoUID] 登录二维码绘制失败，发送文字链接")
+        except Exception as error:
+            log_exception("[WuwaTappoUID] 登录二维码绘制失败，发送文字链接", error)
             return [text]
         return [card]
 
@@ -422,7 +425,6 @@ class LoginManager:
                             account_id=target,
                             cuid=sdk.cuid,
                             expected_digest=expected,
-                            old_token=account.token if account is not None else "",
                             token=result.token,
                             sdk=sdk,
                             sdk_expires_at=time.time() + sdk.expires_in if sdk.expires_in > 0 else 0,
@@ -488,7 +490,6 @@ class LoginManager:
                                 cuid=cred.cuid,
                                 phase="verify",
                                 expected_digest=cred.expected_digest,
-                                old_token=account.token if account is not None else "",
                                 token=cred.token,
                                 sdk=cred.sdk,
                                 sdk_expires_at=cred.sdk_expires_at,
@@ -527,8 +528,8 @@ class LoginManager:
                 )
                 self._checkpoints[key] = checkpoint
                 await self._continue_checkpoint(checkpoint)
-            except Exception:
-                logger.exception("[WuwaTappoUID] 网页登录处理异常，已保留当前结果")
+            except Exception as error:
+                log_exception("[WuwaTappoUID] 网页登录处理异常，已保留当前结果", error)
                 checkpoint = self._checkpoints.get(key)
                 if checkpoint is None:
                     checkpoint = PendingLoginCheckpoint(
@@ -594,8 +595,7 @@ class LoginManager:
                     info = await self.network(self.service.api.me, checkpoint.token, fresh=True)
                     if (
                         str(info.cuid) != checkpoint.cuid
-                        or info.is_domestic is not None
-                        and info.is_domestic != 1
+                        or (info.is_domestic is not None and info.is_domestic != 1)
                         or str(info.server_id) not in ("0", CN_SERVER_ID)
                     ):
                         raise DataError("登录结果的账号或区服不一致，本次未建立绑定。")
@@ -607,6 +607,8 @@ class LoginManager:
                     )
                     if isinstance(error, DataError):
                         checkpoint.outcome_status = "failed"
+                    if checkpoint.outcome_status == "failed" and checkpoint.token:
+                        self.service.api.retire_token(checkpoint.token)
                     checkpoint.message = str(error)
                     checkpoint.notice_text = str(error) + (
                         "\n请重新打开原链接，点击继续登录。"
@@ -625,16 +627,16 @@ class LoginManager:
                 if not bound:
                     await self._superseded(checkpoint)
                     return
+                checkpoint.sdk = None
                 if old_token:
                     self.service.api.retire_token(old_token)
                 account = await Store.account(checkpoint.account_id)
-                assert account is not None
                 # 绑定已提交后先保留最终结果，后续保存失败不重复恢复任务。
                 checkpoint.message = "登录成功，已绑定为当前账号。"
                 checkpoint.notice_text = checkpoint.message + command_hint("\n任务恢复尚未完成，可发送 wt恢复。")
                 checkpoint.result = json.dumps(
                     {
-                        "cuid": mask_cuid(account.cuid),
+                        "cuid": mask_cuid(account.cuid if account is not None else checkpoint.cuid),
                         "region": "国服",
                         "player_name": checkpoint.info.display_name,
                         "task_note": command_hint("任务恢复尚未完成，可发送 wt恢复。"),
@@ -642,34 +644,42 @@ class LoginManager:
                     ensure_ascii=False,
                 )
                 checkpoint.phase = "outcome"
-                await self.service.failures.success("renew:" + account.id)
-                try:
-                    note = await self.service.resume_after_token(account, checkpoint.info.merge_saved(account.info))
-                except (DatabaseWriteTimeout, WriteGateTimeout, SQLAlchemyError, WuwaError) as error:
-                    note = (
-                        "登录成功，但任务尚未恢复："
-                        + self.service.user_reason(error)
-                        + command_hint("；可稍后用 wt恢复。")
+                if account is not None:
+                    await self.service.failures.success("renew:" + account.id)
+                    try:
+                        note = await self.service.resume_after_token(account, checkpoint.info.merge_saved(account.info))
+                    except SQLAlchemyError as error:
+                        await self.service.disable_database(error)
+                        note = (
+                            "登录成功，但任务尚未恢复："
+                            + self.service.user_reason(error)
+                            + command_hint("；可稍后用 wt恢复。")
+                        )
+                    except (DatabaseWriteTimeout, WriteGateTimeout, WuwaError) as error:
+                        note = (
+                            "登录成功，但任务尚未恢复："
+                            + self.service.user_reason(error)
+                            + command_hint("；可稍后用 wt恢复。")
+                        )
+                    if checkpoint.expiry_error:
+                        note += "\n登录态有效期格式异常，已保留新 token：" + checkpoint.expiry_error
+                    note += (
+                        command_hint("\n已保存免验证码恢复凭据，掉线时发送 wt恢复 即可。")
+                        if account.can_recover(row.owner_id)
+                        else "\n本次未启用免验证码恢复。"
                     )
-                if checkpoint.expiry_error:
-                    note += "\n登录态有效期格式异常，已保留新 token：" + checkpoint.expiry_error
-                note += (
-                    command_hint("\n已保存免验证码恢复凭据，掉线时发送 wt恢复 即可。")
-                    if account.can_recover(row.owner_id)
-                    else "\n本次未启用免验证码恢复。"
-                )
-                checkpoint.message = "登录成功，已绑定为当前账号。"
-                checkpoint.result = json.dumps(
-                    {
-                        "cuid": mask_cuid(account.cuid),
-                        "region": "国服",
-                        "player_name": checkpoint.info.display_name,
-                        "task_note": note,
-                    },
-                    ensure_ascii=False,
-                )
-                checkpoint.notice_text = checkpoint.message + "\n" + note
-                checkpoint.phase = "outcome"
+                    checkpoint.result = json.dumps(
+                        {
+                            "cuid": mask_cuid(account.cuid),
+                            "region": "国服",
+                            "player_name": checkpoint.info.display_name,
+                            "task_note": note,
+                        },
+                        ensure_ascii=False,
+                    )
+                    checkpoint.notice_text = checkpoint.message + "\n" + note
+                else:
+                    checkpoint.notice_text = checkpoint.message
             if checkpoint.phase == "outcome":
                 saved = await LoginStore.outcome(
                     key,
@@ -678,6 +688,7 @@ class LoginManager:
                     checkpoint.message,
                     checkpoint.result,
                     checkpoint.notice_text,
+                    attempt_nonce=checkpoint.attempt_nonce,
                 )
                 if not saved:
                     await self._superseded(checkpoint)
@@ -698,6 +709,8 @@ class LoginManager:
             )
 
     async def _superseded(self, checkpoint: PendingLoginCheckpoint) -> None:
+        if checkpoint.token:
+            self.service.api.retire_token(checkpoint.token)
         checkpoint.token = ""
         checkpoint.sdk = None
         checkpoint.phase = "outcome"
@@ -707,7 +720,12 @@ class LoginManager:
         checkpoint.notice_text = checkpoint.message
         await LoginStore.outcome(checkpoint.key, "", "failed", checkpoint.message, "{}", checkpoint.message)
         self._checkpoints.pop(checkpoint.key, None)
+        await self._reset_session_failures(checkpoint.key)
         self.wake_notices()
+
+    async def _reset_session_failures(self, key: str) -> None:
+        for prefix in ("login-local:", "login-worker:", "login-write:"):
+            await self.service.failures.reset(prefix + key)
 
     def wake_checkpoint(self, key: str) -> None:
         self.ensure_worker(key)
@@ -719,10 +737,17 @@ class LoginManager:
         return [item.model_dump(mode="json") for item in self._checkpoints.values()]
 
     def import_checkpoints(self, data: JsonValue) -> None:
-        if isinstance(data, list):
-            self._checkpoints = {
-                item.key: item for item in (PendingLoginCheckpoint.model_validate(value) for value in data)
-            }
+        if not isinstance(data, list):
+            return
+        loaded: dict[str, PendingLoginCheckpoint] = {}
+        for value in data:
+            try:
+                item = PendingLoginCheckpoint.model_validate(value)
+            except ValidationError:
+                logger.warning("[WuwaTappoUID] 忽略格式不兼容的登录补写快照。")
+                continue
+            loaded[item.key] = item
+        self._checkpoints = loaded
 
     async def maintain_sessions(self, *, startup: bool = False) -> None:
         protected = tuple(self._processing | self._checkpoints.keys())
@@ -734,12 +759,14 @@ class LoginManager:
                 if snapshot.id in self._processing or snapshot.id in self._checkpoints:
                     continue
                 if await Store.finish_login(snapshot.id, time.time(), startup=startup):
+                    await self._reset_session_failures(snapshot.id)
                     self.wake_notices()
-                await Store.cleanup_login(snapshot.id, time.time())
+                if await Store.cleanup_login(snapshot.id, time.time()):
+                    await self._reset_session_failures(snapshot.id)
         for snapshot in await Store.login_cleanup_candidates(time.time()):
             async with self.service.user_lock(snapshot.owner_id):
-                if snapshot.id not in self._checkpoints:
-                    await Store.cleanup_login(snapshot.id, time.time())
+                if snapshot.id not in self._checkpoints and await Store.cleanup_login(snapshot.id, time.time()):
+                    await self._reset_session_failures(snapshot.id)
 
     async def poll_checkpoint_one(self, checkpoint: PendingLoginCheckpoint) -> None:
         if self.service.user_lock(checkpoint.owner_id).locked():
@@ -750,11 +777,11 @@ class LoginManager:
             async with self.service.account_lock(checkpoint.account_id):
                 try:
                     await self._continue_checkpoint(checkpoint)
-                except SQLAlchemyError:
+                except (SQLAlchemyError, OperationStopped):
                     raise
                 except Exception as error:
                     if self.service.failures.attempts("login-write:" + checkpoint.key) == 0:
-                        logger.exception("[WuwaTappoUID] 登录补写出现程序异常，已保留结果")
+                        log_exception("[WuwaTappoUID] 登录补写出现程序异常，已保留结果", error)
                     checkpoint.retry_after = time.time() + 900
                     await self.service.failures.fail(
                         "login-write:" + checkpoint.key,
@@ -772,7 +799,7 @@ class LoginManager:
             await self.complete_key(snapshot.id, None)
             await self.service.failures.success(failure_key)
             self.wake_notices()
-        except SQLAlchemyError:
+        except (SQLAlchemyError, OperationStopped):
             raise
         except Exception as error:
             write_timeout = isinstance(error, (DatabaseWriteTimeout, WriteGateTimeout))
@@ -781,7 +808,7 @@ class LoginManager:
                 and not isinstance(error, WuwaError)
                 and self.service.failures.attempts(failure_key) == 0
             ):
-                logger.exception("[WuwaTappoUID] 本地登录会话处理异常")
+                log_exception("[WuwaTappoUID] 本地登录会话处理异常", error)
             phase = "本地登录写入超时" if write_timeout else "本地登录会话处理"
             detail = f"{snapshot.platform} 用户 {mask_cuid(snapshot.user_id)}：{self.service.error_detail(error)}"
             await self.service.failures.fail(failure_key, phase, detail, snapshot.account_id)
@@ -795,7 +822,7 @@ class LoginManager:
             return
         try:
             row = await self.get_key(snapshot.id)
-            if row.external_synced:
+            if row.external_synced or not row.external_poll_token:
                 self._remote_retries.pop(row.id, None)
                 return
             if row.id in self._checkpoints:
@@ -818,7 +845,7 @@ class LoginManager:
                     return
                 result = await self.complete_key(row.id, data.login)
                 row = await Store.login_session(row.id)
-                if row is None or row.id in self._checkpoints:
+                if row is None or row.id in self._checkpoints or row.external_synced or not row.external_poll_token:
                     return
                 self.wake_notices()
             else:
@@ -828,7 +855,7 @@ class LoginManager:
                 if row.id not in self._checkpoints:
                     await LoginStore.confirm_external(row)
             self._remote_retries.pop(row.id, None)
-        except SQLAlchemyError:
+        except (SQLAlchemyError, OperationStopped):
             raise
         except Exception as error:
             async with self.service.user_lock(snapshot.owner_id):
@@ -849,6 +876,6 @@ class LoginManager:
                 if isinstance(error, WuwaError):
                     logger.warning(f"[WuwaTappoUID] 外置登录通信失败，将在链接有效期内退避重试：{detail}")
                 else:
-                    logger.exception("[WuwaTappoUID] 外置登录轮询出现程序异常，将在链接有效期内退避重试")
+                    log_exception("[WuwaTappoUID] 外置登录轮询出现程序异常，将在链接有效期内退避重试", error)
             delay = (3, 6, 12, 24, 30)[min(attempts, 4)]
             self._remote_retries[row.id] = (attempts + 1, time.time() + delay)

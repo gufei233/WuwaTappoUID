@@ -109,9 +109,18 @@
       const response = await fetch(submitUrl,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({auth,login}),cache:"no-store"});
       if (!response.ok) throw new Error(`登录服务请求失败（接口 login，HTTP ${response.status}）。`);
       const result = await response.json();
-      if (!result.success) {show(result.msg || "提交失败，请刷新页面重试。",true);return;}
+      if (!result.success) {
+        button.textContent = sessionStatus === "verifying" ? "继续登录" : "登录";
+        if (sessionStatus === "verifying" && Date.now() < initial.data.expires_at) {busy = false;button.disabled = false;}
+        show(result.msg || "提交失败，请刷新页面重试。",true);
+        return;
+      }
       accepted();
-    } catch (error) {show(error.message + "\n请返回机器人查看结果，或刷新本页确认。",true);}
+    } catch (error) {
+      button.textContent = sessionStatus === "verifying" ? "继续登录" : "登录";
+      if (sessionStatus === "verifying" && Date.now() < initial.data.expires_at) {busy = false;button.disabled = false;}
+      show(error.message + "\n请返回机器人查看结果，或刷新本页确认。",true);
+    }
   }
   codeButton.addEventListener("click",async () => {
     if (!phone.reportValidity()) return;
@@ -149,7 +158,10 @@
     else if (sessionStatus === "pending") {enableInputs(true);button.disabled = false;}
     else {form.hidden = true;show(initial.msg || `链接已失效，请重新发送 ${loginCommand}。`,true);return;}
     expiryTimer = setInterval(() => {
-      if (Date.now() >= initial.data.expires_at && !busy) {enableInputs(false);button.disabled = true;show(`链接已过期，请重新发送 ${loginCommand}。`,true);clearInterval(expiryTimer);}
+      if (Date.now() >= initial.data.expires_at && !busy) {
+        sessionStatus = "expired";clearInterval(resendTimer);codeButton.textContent = "获取验证码";
+        enableInputs(false);button.disabled = true;show(`链接已过期，请重新发送 ${loginCommand}。`,true);clearInterval(expiryTimer);
+      }
     },1000);
   }
   initialize();

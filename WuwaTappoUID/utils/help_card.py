@@ -9,7 +9,20 @@ from gsuid_core.utils.fonts.fonts import core_font
 from PIL import Image, ImageDraw, ImageFont
 
 from .render_cache import current_config
-from .render_common import BG, BROWN, SOFT, asset, background, draw_text, footer, paste_scaled, rounded_mask, s, shadow
+from .render_common import (
+    BG,
+    BROWN,
+    SOFT,
+    asset,
+    background,
+    draw_text,
+    ellipsize,
+    footer,
+    paste_scaled,
+    rounded_mask,
+    s,
+    shadow,
+)
 from .settings import chest_task_hours, max_click_increment
 
 # 图片与文字帮助共享指令和说明。
@@ -151,11 +164,9 @@ def render(prefix: str) -> Image.Image:
             row = []
             for name in names[start : start + 2]:
                 arg, detail = by_name[name]
-                width = COLUMN_W
-                available = s(width - ROW_PAD * 2 - ICON_W - TEXT_GAP)
-                lines = wrap(detail, details, available if width != COLUMN_W else detail_width)
+                lines = wrap(detail, details, detail_width)
                 height = ROW_PAD * 2 + 26 + 7 + DETAIL_STEP * len(lines)
-                row.append((name, arg, lines, width, height))
+                row.append((name, arg, lines, COLUMN_W, height))
             row_h = max(item[4] for item in row)
             rows.append((cursor, row, row_h))
             cursor += row_h + 12
@@ -190,7 +201,18 @@ def render(prefix: str) -> Image.Image:
                 text_x = x + ROW_PAD + ICON_W + TEXT_GAP
                 right = draw_text(draw, text_x, y + ROW_PAD, 26, prefix + name, 19, BROWN, rounded=False, weight=660)
                 if arg:
-                    draw_text(draw, right + 8, y + ROW_PAD + 4, 20, arg, 13, (181, 112, 73), rounded=False, weight=520)
+                    arg_limit = max(24.0, x + width - ROW_PAD - (right + 8))
+                    draw_text(
+                        draw,
+                        right + 8,
+                        y + ROW_PAD + 4,
+                        20,
+                        ellipsize(arg, 13, arg_limit),
+                        13,
+                        (181, 112, 73),
+                        rounded=False,
+                        weight=520,
+                    )
                 text_y = y + ROW_PAD + 26 + 7
                 for line in lines:
                     draw_text(draw, text_x, text_y, DETAIL_STEP, line, DETAIL_SIZE, SOFT, rounded=False, weight=430)

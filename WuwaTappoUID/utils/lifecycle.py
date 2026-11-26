@@ -1,7 +1,6 @@
 """跨插件热重载保存实例归属，等待在途操作收尾后交接。"""
 
 import asyncio
-import traceback
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from functools import wraps
@@ -10,9 +9,9 @@ from typing import TYPE_CHECKING, ParamSpec, Protocol, TypeVar, runtime_checkabl
 from gsuid_core.aps import scheduler
 from gsuid_core.logger import logger
 from gsuid_core.webconsole.app_app import app
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError
 
-from .diagnostics import current_diagnostics
+from .diagnostics import current_diagnostics, log_exception
 from .schema import WuwaError
 
 if TYPE_CHECKING:
@@ -37,7 +36,7 @@ class RuntimeHandle(Protocol):
     service: "Service"
 
     def stop(self) -> None: ...
-    async def drain(self) -> dict[str, JsonValue]: ...
+    async def drain(self, *, shutting_down: bool = False) -> dict[str, JsonValue]: ...
     async def _run_registered(
         self, operation: Callable[P, Awaitable[R]], *args: P.args, cancellable: bool = False, **kwargs: P.kwargs
     ) -> R: ...
@@ -93,6 +92,8 @@ class RuntimeOwner:
         self.start_jobs: Callable[[], Awaitable[None]]
         if slot.current is not None:
             slot.current.stop()
+        if slot.latest is not None and slot.latest is not slot.current:
+            slot.latest.stop()
         slot.latest = self
         service.runtime = self
 
@@ -169,19 +170,10 @@ class RuntimeOwner:
                 return
             error = done.exception()
             if error is not None:
-                # 只输出源码位置，不格式化异常输入或捕获的局部凭据。
-                frames = "".join(traceback.format_tb(error.__traceback__))
-                logger.error(f"[WuwaTappoUID] 后台任务异常：{type(error).__name__}\n{frames}", exc_info=False)
+                log_exception("[WuwaTappoUID] 后台任务异常", error)
 
         task.add_done_callback(report)
         return task
-
-    def entry(self, operation: Callable[P, Awaitable[R]], *, cancellable: bool = False) -> Callable[P, Awaitable[R]]:
-        @wraps(operation)
-        async def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
-            return await self.run(operation, *args, cancellable=cancellable, **kwargs)
-
-        return wrapped
 
     def background_entry(
         self, operation: Callable[P, Awaitable[None]], *, cancellable: bool = False
@@ -199,21 +191,44 @@ class RuntimeOwner:
 
         return wrapped
 
-    async def drain(self) -> dict[str, JsonValue]:
+    async def drain(self, *, shutting_down: bool = False) -> dict[str, JsonValue]:
         if self._draining is None:
-            self._draining = asyncio.create_task(self._drain())
+            self._draining = asyncio.create_task(self._drain(shutting_down=shutting_down))
         return await asyncio.shield(self._draining)
 
-    async def _drain(self) -> dict[str, JsonValue]:
+    async def shutdown(self) -> None:
+        self.stop()
+        async with slot.lock:
+            if slot.latest is self:
+                slot.latest = None
+            if slot.current is self:
+                slot.current = None
+            await self.drain(shutting_down=True)
+
+    async def _drain(self, *, shutting_down: bool = False) -> dict[str, JsonValue]:
         self.stop()
         if self.tasks:
             pending = asyncio.gather(*tuple(self.tasks), return_exceptions=True)
-            try:
-                async with asyncio.timeout(60):
-                    await asyncio.shield(pending)
-            except TimeoutError:
-                await self.service.failures.fail("reload", "热重载交接", "旧操作仍未结束，新实例继续等待。", limit=1)
-                await pending
+            if shutting_down:
+                try:
+                    async with asyncio.timeout(15):
+                        await asyncio.shield(pending)
+                except TimeoutError:
+                    logger.warning("[WuwaTappoUID] 进程退出等待在途任务超时，已强制取消剩余后台任务。")
+                    for task in tuple(self.tasks):
+                        task.cancel()
+                    await pending
+            else:
+                try:
+                    async with asyncio.timeout(60):
+                        await asyncio.shield(pending)
+                except TimeoutError:
+                    await self.service.failures.fail(
+                        "reload", "热重载交接", "旧操作仍未结束，新实例继续等待。", limit=1
+                    )
+                    # ALERT_JOB 已在 stop() 移除，直接尝试投递告警，避免卡死期间主人收不到提醒。
+                    await self.service.failures.flush_alerts()
+                    await pending
         await self.service.flush_all_pending_writes()
         await self.resources.close()
         checkpoints = self.login.export_checkpoints()
@@ -239,15 +254,34 @@ class RuntimeOwner:
             await self.activate(start=True)
 
 
+def _import_failures(owner: RuntimeHandle, transfer: dict[str, JsonValue]) -> None:
+    from .failures import Failure
+
+    failure_data = transfer.get("failures", {})
+    if not isinstance(failure_data, dict):
+        return
+    restored: dict[str, Failure] = {}
+    for key, value in failure_data.items():
+        try:
+            restored[key] = Failure.model_validate(value)
+        except ValidationError:
+            continue
+    owner.service.failures._failures = {**restored, **owner.service.failures._failures}
+
+
 async def _activate_latest() -> None:
     async with slot.lock:
         transfer = slot.transfer
         current = slot.current
         latest = slot.latest
         if current is not None and current is latest:
-            if latest is not None and latest._start_requested and not latest.started:
+            if latest is not None and latest._start_requested and not latest.started and not latest.service.closing:
                 latest.accepting = True
-                await latest._run_registered(latest.start_jobs)
+                try:
+                    await latest._run_registered(latest.start_jobs)
+                except BaseException:
+                    latest.accepting = False
+                    raise
                 latest.started = True
             if slot.latest is latest:
                 return
@@ -258,33 +292,33 @@ async def _activate_latest() -> None:
             slot.current = None
         while slot.latest is not None:
             owner = slot.latest
+            if owner.service.closing:
+                return
             owner.login.import_checkpoints(transfer.get("checkpoints", []))
             if "pending_writes" in transfer:
                 owner.service.import_pending_writes(transfer["pending_writes"])
+            # 在 initialize 之前导入旧失败计数，确保本次初始化成功/会话导入恢复不会被旧状态覆盖。
+            _import_failures(owner, transfer)
             await owner._run_registered(owner.initialize)
-            from .failures import Failure
-
-            failure_data = transfer.get("failures", {})
-            if isinstance(failure_data, dict):
-                owner.service.failures._failures = {
-                    **{key: Failure.model_validate(value) for key, value in failure_data.items()},
-                    **owner.service.failures._failures,
-                }
-            if slot.latest is not owner:
+            if slot.latest is not owner or owner.service.closing:
                 transfer = await owner.drain()
                 slot.transfer = transfer
                 continue
             slot.current = owner
+            slot.transfer = {}
             if owner._start_requested:
                 owner.accepting = True
-                await owner._run_registered(owner.start_jobs)
+                try:
+                    await owner._run_registered(owner.start_jobs)
+                except BaseException:
+                    owner.accepting = False
+                    raise
                 owner.started = True
-            if slot.latest is not owner:
+            if slot.latest is not owner or owner.service.closing:
                 transfer = await owner.drain()
                 slot.transfer = transfer
                 slot.current = None
                 continue
-            slot.transfer = {}
             logger.info(f"[WuwaTappoUID] 运行实例 {owner.generation} 已完成初始化和任务交接。")
             return
 

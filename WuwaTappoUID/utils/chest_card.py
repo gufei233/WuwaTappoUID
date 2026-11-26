@@ -68,7 +68,7 @@ def card(canvas: Image.Image, draw: ImageDraw.ImageDraw, x: float, y: float, ite
         try:
             box = s(CARD * 0.88)
             picture = prepared_sprite(item.image, box, box)
-        except OSError:
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
             picture = None
         if picture is not None:
             prize = Image.new("RGBA", (s(CARD), s(CARD)), (0, 0, 0, 0))

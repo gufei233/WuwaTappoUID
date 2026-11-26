@@ -15,8 +15,9 @@ from gsuid_core.utils.database.write_gate import WriteGateTimeout
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
-from .utils.api import WuwaAPI, background_task, with_read_cache
+from .utils.api import WuwaAPI, background_task
 from .utils.database import Account, AccountLink, Binding, Store, ensure_database_schema
+from .utils.diagnostics import log_exception
 from .utils.failures import ALERT_JOB
 from .utils.lifecycle import RuntimeOwner
 from .utils.login import LoginManager
@@ -49,6 +50,7 @@ RESOURCE_JOB = "WuwaTappoUID:resources"
 HISTORY_JOB = "WuwaTappoUID:history"
 _initialize_lock = asyncio.Lock()
 _initialize_attempted = False
+_resource_loop_lock = asyncio.Lock()
 
 
 async def import_sessions() -> None:
@@ -90,6 +92,7 @@ async def import_sessions() -> None:
             account.subscribe_threshold = old_account.subscribe_threshold
             account.subscribe_roles = old_account.subscribe_roles
             account.subscribe_role_names = old_account.subscribe_role_names
+            account.bag_snapshot = old_account.bag_snapshot
             account.info = UserInfo.model_validate_json(account.info).merge_saved(old_account.info).model_dump_json()
             if old_account.sdk_owner_id != owner:
                 account.sdk_token = old_account.sdk_token
@@ -125,14 +128,17 @@ async def initialize() -> None:
             await service.failures.load()
             logger.info(f"[WuwaTappoUID] 已加载待发送告警，后台连续异常上限 {retry_limit()} 次（本次运行计数）。")
             await ensure_database_schema()
-            await login.maintain_sessions(startup=True)
+            try:
+                await login.maintain_sessions(startup=True)
+            except (DatabaseWriteTimeout, WriteGateTimeout) as error:
+                logger.warning(f"[WuwaTappoUID] 启动期登录会话清理遇写超时，交由后台巡检继续：{type(error).__name__}")
             await api.start()
             await resources.load()
         except (SQLAlchemyError, DatabaseSchemaError) as error:
             await service.disable_database(error)
             return
         except Exception as error:
-            logger.exception("[WuwaTappoUID] 插件初始化失败")
+            log_exception("[WuwaTappoUID] 插件初始化失败", error)
             service.database_error = "插件初始化失败，后台任务未启动，请检查首次异常并重启。"
             await service.failures.fail("initialize", "插件初始化", service.error_detail(error), limit=1)
             return
@@ -144,6 +150,8 @@ async def initialize() -> None:
         await service.failures.success("initialize")
         try:
             await import_sessions()
+        except OperationStopped:
+            return
         except SQLAlchemyError as error:
             await service.disable_database(error)
         except (WuwaError, OSError, DatabaseWriteTimeout, WriteGateTimeout) as error:
@@ -153,18 +161,18 @@ async def initialize() -> None:
 
 
 def schedule_resource_retry() -> None:
-    if service.closing or not owner.active:
+    if service.closing or not owner.active or _resource_loop_lock.locked():
         return
     retry_at = resources.next_retry_at
-    if retry_at is None:
-        if not resources.incomplete:
-            job = scheduler.get_job(RESOURCE_JOB)
-            if job is not None:
-                job.remove()
+    needs_retry = retry_at is not None or resources.incomplete or service.failures.blocked("resources")
+    if not needs_retry:
+        job = scheduler.get_job(RESOURCE_JOB)
+        if job is not None:
+            job.remove()
         return
     run_at = max(
         time.time() + 1,
-        retry_at,
+        retry_at or 0.0,
         service.failures.retry_after("resources"),
         service.failures.network_retry_after("resources"),
     )
@@ -182,13 +190,15 @@ def schedule_resource_retry() -> None:
 
 @background_task
 async def wt_update_resources(*, cooldown_retry: bool = False) -> None:
+    if _resource_loop_lock.locked():
+        return
     # 连续异常计数仅在本次运行中使用，待发送告警单独落盘。
     allow_blocked = cooldown_retry
-    try:
+    async with _resource_loop_lock:
         while not service.closing:
             if service.failures.blocked("resources"):
                 if not allow_blocked:
-                    return
+                    break
                 allow_blocked = False
             else:
                 allow_blocked = False
@@ -203,11 +213,11 @@ async def wt_update_resources(*, cooldown_retry: bool = False) -> None:
                 if delay:
                     await asyncio.sleep(delay)
             if service.closing:
-                return
+                break
             try:
                 result = await resources.update(compact_log=True)
             except OperationStopped:
-                return
+                break
             except MaintenanceError:
                 if service.failures.blocked("resources"):
                     allow_blocked = True
@@ -215,24 +225,24 @@ async def wt_update_resources(*, cooldown_retry: bool = False) -> None:
                 continue
             except Exception as error:
                 if service.failures.attempts("resources") == 0:
-                    logger.exception("[WuwaTappoUID] 资源更新出现意外错误")
+                    log_exception("[WuwaTappoUID] 资源更新出现意外错误", error)
                 await service.failures.fail("resources", "资源更新", service.error_detail(error), blocked_delay=900)
             else:
                 logger.info(f"[WuwaTappoUID] {result}")
                 if not resources.incomplete:
                     await service.failures.success("resources")
-                    return
+                    break
                 if resources.core_ready:
                     await service.failures.record_network_backoff("resources", "资源更新", result, quiet=True)
                 else:
                     await service.failures.fail("resources", "资源更新", result, blocked_delay=900)
             if service.closing:
-                return
-    finally:
-        schedule_resource_retry()
+                break
+    schedule_resource_retry()
 
 
 async def start_jobs() -> None:
+    register_status_panel(service)
     scheduler.add_job(
         owner.background_entry(service.failures.flush_alerts),
         "interval",
@@ -246,7 +256,6 @@ async def start_jobs() -> None:
     if not service.database_ready:
         logger.error("[WuwaTappoUID] 初始化未完成，不恢复宝箱任务；请检查首次启动异常。", exc_info=False)
         return
-    register_status_panel(service)
     jobs = (
         (MAINTAIN_JOB, maintain, 60, "WuwaTappo 任务巡检"),
         (NOTICE_JOB, service.flush_notices, 60, "WuwaTappo 结果通知"),
@@ -283,8 +292,24 @@ async def start_jobs() -> None:
 async def maintain() -> None:
     if service.closing or not service.database_ready:
         return
-    await login.maintain_sessions()
-    await login.restore_workers()
+    if service.failures.retry_after("maintain") > time.time():
+        return
+    try:
+        await login.maintain_sessions()
+        await login.restore_workers()
+    except SQLAlchemyError as error:
+        await service.disable_database(error)
+        return
+    except (MaintenanceError, OperationStopped):
+        return
+    except Exception as error:
+        if (
+            not isinstance(error, (DatabaseWriteTimeout, WriteGateTimeout))
+            and service.failures.attempts("maintain") == 0
+        ):
+            log_exception("[WuwaTappoUID] 登录巡检出现意外错误", error)
+        await service.failures.fail("maintain", "登录巡检", service.error_detail(error))
+        return
     await service.maintain()
 
 
@@ -298,18 +323,18 @@ async def wt_start() -> None:
 
 
 @gss.on_bot_connect
-@with_read_cache
 async def wt_bot_connected() -> None:
     if owner.active:
-        service.failures.wake_alerts()
+        service.failures.wake_alerts(reset_cooldown=True)
         await service.failures.wake_notifications()
         service.wake_notices()
 
 
 @on_core_shutdown(priority=-10)
 async def wt_shutdown() -> None:
-    # GS重启前也会执行退出钩子；只有实际退出时才设置该事件。
+    # GS重启前也会执行退出钩子；非真正退出时先无损补写待落盘记录，同时保留运行态。
     if not shutdown_event.is_set():
-        logger.debug("[WuwaTappoUID] 核心尚未实际退出，保留网络会话与后台任务。")
+        await service.flush_all_pending_writes()
+        logger.debug("[WuwaTappoUID] 核心尚未实际退出，已补写待落盘队列并保留网络会话与后台任务。")
         return
-    await owner.drain()
+    await owner.shutdown()

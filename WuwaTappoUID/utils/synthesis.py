@@ -67,6 +67,15 @@ def highest_tiers(atlas: list[Item]) -> dict[str, str]:
     return highest
 
 
+def _asset_int(asset_id: int | str) -> int:
+    if isinstance(asset_id, bool):
+        raise DataError("背包包含非数字物品 ID，已停止合成。")
+    try:
+        return int(asset_id)
+    except (ValueError, TypeError):
+        raise DataError("背包包含非数字物品 ID，已停止合成。") from None
+
+
 def next_recipe(
     items: list[Item], highest: dict[str, str], *, same_level: bool = False, kind: str | None = None
 ) -> Recipe | None:
@@ -84,9 +93,10 @@ def next_recipe(
             if sum(item.quantity - 1 for item in group) < cost:
                 continue
             material_ids: list[int] = []
-            for item in sorted(group, key=lambda entry: int(entry.asset_id)):
+            for item in sorted(group, key=lambda entry: _asset_int(entry.asset_id)):
+                asset_id = _asset_int(item.asset_id)
                 count = min(item.quantity - 1, cost - len(material_ids))
-                material_ids.extend([int(item.asset_id)] * count)
+                material_ids.extend([asset_id] * count)
                 if len(material_ids) == cost:
                     return Recipe(same_level, material_ids)
     return None

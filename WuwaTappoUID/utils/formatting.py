@@ -27,16 +27,19 @@ def mask_cuid(cuid: str | int) -> str:
 
 
 def date_text(timestamp: float) -> str:
-    if timestamp <= 0:
-        return "已可开启"
-    return datetime.fromtimestamp(timestamp, CHINA).strftime("%m-%d %H:%M")
+    if not math.isfinite(timestamp) or timestamp <= 0:
+        return "未知"
+    try:
+        return datetime.fromtimestamp(timestamp, CHINA).strftime("%m-%d %H:%M")
+    except (OverflowError, OSError, ValueError):
+        return "未知"
 
 
 def remaining_text(seconds: float) -> str:
-    seconds = max(0, math.ceil(seconds))
-    hours, seconds = divmod(seconds, 3600)
-    minutes, seconds = divmod(seconds, 60)
-    return f"{hours}小时{minutes}分{seconds}秒"
+    total = 0 if not math.isfinite(seconds) else max(0, math.ceil(seconds))
+    hours, rest = divmod(total, 3600)
+    minutes, sec = divmod(rest, 60)
+    return f"{hours}小时{minutes}分{sec}秒"
 
 
 def counts(info: UserInfo) -> str:
@@ -60,7 +63,8 @@ def task_text(task: ChestTask | None) -> str:
         return "自动开箱：未开启"
     if task.remaining(now) <= 0:
         return command_hint("自动开箱：本轮已到期，发送 wt宝箱 开启新一轮")
-    state = "运行中" if task.status == "active" else f"已暂停（{PAUSE_REASONS.get(task.pause_reason, '已暂停')}）"
+    reason = PAUSE_REASONS.get(task.pause_reason, "")
+    state = "运行中" if task.status == "active" else (f"已暂停（{reason}）" if reason else "已暂停")
     deadline = "恢复后重新计算" if task.timer_paused else date_text(task.expires_at)
     return (
         f"自动开箱：{state}\n剩余：{remaining_text(task.remaining(now))}\n"

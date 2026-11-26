@@ -105,9 +105,9 @@ def width_of(parts: list[tuple[ImageFont.FreeTypeFont, str]], spacing: float = 0
     return sum(font.getlength(text) for font, text in parts) + spacing * sum(len(text) for _, text in parts)
 
 
-def baseline(top: float, line: float, size: int, rounded: bool) -> float:
+def baseline(top: float, line: float, size: int, rounded: bool, weight: int = 520) -> float:
     """CSS 行盒里的基线位置：内容区（上伸 + 下伸）在行高里上下居中。"""
-    font = tappo(size) if rounded and tappo(size) is not None else misans(size)
+    font = tappo(size) if rounded and tappo(size) is not None else misans(size, weight)
     assert font is not None
     ascent, descent = font.getmetrics()
     return s(top) + (s(line) - ascent - descent) / 2 + ascent
@@ -131,7 +131,7 @@ def draw_text(
     parts = runs(text, size, rounded=rounded, weight=weight)
     total = width_of(parts, s(spacing))
     start = {"left": s(x), "center": s(x) - total / 2, "right": s(x) - total}[align]
-    y = baseline(top, line, size, rounded)
+    y = baseline(top, line, size, rounded, weight)
     for font, chunk in parts:
         if spacing:
             for char in chunk:
@@ -268,7 +268,7 @@ def avatar(canvas: Image.Image, raw: bytes | None, width: int = WIDTH) -> None:
                 )
                 with picture.crop(box) as cropped, cropped.resize((inner, inner), Image.LANCZOS) as resized:
                     face.alpha_composite(resized)
-        except OSError:
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
             pass
     mask = Image.new("L", (inner, inner), 0)
     ImageDraw.Draw(mask).ellipse((0, 0, inner - 1, inner - 1), fill=255)
@@ -364,7 +364,10 @@ def progress_box(
                 "RGB",
                 (filled, 1),
                 b"".join(
-                    bytes(round(a + (b - a) * i / max(1, filled - 1)) for a, b in zip((245, 183, 122), (233, 140, 93)))
+                    bytes(
+                        round(a + (b - a) * i / max(1, filled - 1))
+                        for a, b in zip((245, 183, 122), (233, 140, 93), strict=True)
+                    )
                     for i in range(filled)
                 ),
             ).resize((filled, s(10)))
@@ -374,13 +377,14 @@ def progress_box(
 
 
 def footer(draw: ImageDraw.ImageDraw, y: float, width: float = WIDTH) -> None:
+    cfg = current_config.get()
     parts = (
         ("Powered by ", 430),
         ("GsCore", 700),
         (" & Created By ", 430),
         ("WuwaTappoUID", 700),
         (" Bot：", 430),
-        ((current_config.get().bot_name if current_config.get() is not None else bot_name()), 630),
+        (cfg.bot_name if cfg is not None else bot_name(), 630),
     )
     size = 13
     total = sum(misans(size, weight).getlength(value) for value, weight in parts) / SCALE
