@@ -20,14 +20,13 @@ from sqlalchemy.exc import SQLAlchemyError
 from . import login_remote
 from .command_text import command_hint
 from .database import Account, LoginSession, Store, identity
-from .devices import recover_device
+from .devices import verify_login
 from .diagnostics import log_exception, measure
 from .formatting import mask_cuid
 from .login_card import render_login
 from .login_store import LoginStore, PendingCredential
 from .render_cache import render_in_thread
 from .schema import (
-    CN_SERVER_ID,
     ApiError,
     DataError,
     LoginData,
@@ -401,16 +400,6 @@ class LoginManager:
                         if row.expires_at <= time.time() or self.service.closing:
                             raise WuwaError(command_hint("登录链接已到期或插件正在重载，请重新发送 wt登录。"))
                         roles = await self.network(self.service.api.login_roles, sdk)
-                        role = next(
-                            (
-                                item
-                                for item in roles.items
-                                if str(item.playerId).isdigit()
-                                and int(item.playerId) > 0
-                                and item.serverId == CN_SERVER_ID
-                            ),
-                            None,
-                        )
                         if row.expires_at <= time.time() or self.service.closing:
                             raise WuwaError(command_hint("登录链接已到期或插件正在重载，请重新发送 wt登录。"))
                         account = await Store.account(target)
@@ -421,7 +410,7 @@ class LoginManager:
                             if row.expires_at <= time.time() or self.service.closing:
                                 raise WuwaError(command_hint("登录链接已到期或插件正在重载，请重新发送 wt登录。"))
                             return await self.service.api.exchange_sdk_token(
-                                sdk, role, roles.channelId, device_key=target
+                                sdk, roles.domestic_role, roles.channelId, device_key=target
                             )
 
                         result = await self.network(exchange)
@@ -605,38 +594,26 @@ class LoginManager:
                     return
                 try:
                     expected = await self.service.api.device.for_account(checkpoint.account_id)
-                    info, expiry, activated = await self.network(
-                        recover_device,
+                    info, expiry, checkpoint.activated, checkpoint.device_id = await self.network(
+                        verify_login,
                         self.service.api,
                         checkpoint.token,
                         checkpoint.cuid,
-                        1,
-                        device_key=checkpoint.account_id,
+                        expected,
+                        checkpoint.device_id,
                         allow_activate=bool(checkpoint.sdk),
-                        login_inactive=checkpoint.login_inactive,
+                        inactive=checkpoint.login_inactive,
                     )
                     if expiry:
                         checkpoint.token_expires_at = expiry
                         checkpoint.expiry_error = ""
-                    checkpoint.activated = activated
-                    if checkpoint.sdk and (info.active_device_id == expected or info.device_id == expected):
-                        checkpoint.device_id = expected
-                    if (
-                        str(info.cuid) != checkpoint.cuid
-                        or (info.is_domestic is not None and info.is_domestic != 1)
-                        or str(info.server_id) not in ("0", CN_SERVER_ID)
-                    ):
-                        raise DataError("登录结果的账号或区服不一致，本次未建立绑定。")
                 except OperationStopped:
                     raise
                 except WuwaError as error:
-                    checkpoint.outcome_status = (
-                        "failed" if isinstance(error, ApiError) and error.is_auth else "verifying"
+                    failed = isinstance(error, DataError) or (
+                        isinstance(error, ApiError) and (error.invalid_login_candidate or error.code == 12001)
                     )
-                    if isinstance(error, DataError) or (
-                        isinstance(error, ApiError) and error.code in (12001, 12003, 12005, 12006, 12009)
-                    ):
-                        checkpoint.outcome_status = "failed"
+                    checkpoint.outcome_status = "failed" if failed else "verifying"
                     if checkpoint.outcome_status == "failed" and checkpoint.token:
                         self.service.api.retire_token(checkpoint.token)
                     checkpoint.message = str(error)

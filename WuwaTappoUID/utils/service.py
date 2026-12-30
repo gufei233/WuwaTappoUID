@@ -20,7 +20,7 @@ from gsuid_core.utils.database.write_gate import WriteGateTimeout
 from pydantic import BaseModel, JsonValue, ValidationError
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
-from . import nightly, notifications, synthesis_service
+from . import click_service, nightly, notifications, synthesis_service
 from .api import WuwaAPI, background_task, with_read_cache
 from .backpack import BagFilter
 from .cards import Cards, ResultContext
@@ -37,7 +37,7 @@ from .database import (
     identity,
     new_id,
 )
-from .devices import ACTIVATED, EXTERNAL, activation_note, recover_device
+from .devices import ACTIVATED, EXTERNAL, activation_note, recover_device, verify_login
 from .diagnostics import Diagnostics, MeasuredLock, log_exception, measure
 from .failures import Failures
 from .formatting import account_text, counts, date_text, mask_cuid, remaining_text, task_text
@@ -51,7 +51,6 @@ from .schema import (
     CHEST_CLICK_COST,
     CHEST_COOLDOWN,
     CN_SERVER_ID,
-    CODE_OK,
     INACTIVE_RETENTION_DAYS,
     NET_SERVER_IDS,
     RENEW_WINDOW,
@@ -439,7 +438,7 @@ class Service:
                             text=self.expired_message(account, task.owner_id) + "\n任务维持原暂停状态。",
                         )
                     )
-                elif not was_expired and account.can_recover(task.owner_id):
+                elif (not was_expired or was_active) and account.can_recover(task.owner_id):
                     notice = await nightly.pause_notice(
                         task, account, self.expired_message(account, task.owner_id) + "\n自动开箱已暂停。"
                     )
@@ -498,29 +497,14 @@ class Service:
         summary = account_text(info, account.domestic)
         return ["账号数据已取得，图片暂不可用。\n" + summary + "\n" + task_text(task)]
 
-    @staticmethod
-    def _apply_saved_account(account: Account, saved: Account) -> None:
-        account.token = saved.token
-        account.subscribed = saved.subscribed
-        account.subscribe_threshold = saved.subscribe_threshold
-        account.subscribe_roles = saved.subscribe_roles
-        account.subscribe_role_names = saved.subscribe_role_names
-        account.token_expires_at = saved.token_expires_at
-        account.token_renew_after = saved.token_renew_after
-        account.token_state = saved.token_state
-        account.device_id = saved.device_id
-        account.device_sleeping = saved.device_sleeping
-        account.token_source = saved.token_source
-        account.renew_unsupported = saved.renew_unsupported
-        account.pending_login = saved.pending_login
-        account.sdk_token = saved.sdk_token
-        account.sdk_openid = saved.sdk_openid
-        account.sdk_username = saved.sdk_username
-        account.sdk_expires_at = saved.sdk_expires_at
-        account.sdk_owner_id = saved.sdk_owner_id
-        account.info = saved.info
-        account.bag_snapshot = saved.bag_snapshot
-        account.verified_at = saved.verified_at
+    async def _reload_account(self, account: Account) -> None:
+        """在账号锁内重读会话与业务数据，保留绑定身份。"""
+        saved = await Store.account(account.id)
+        if saved is None:
+            raise WuwaError("绑定的账号数据缺失，请重新绑定。")
+        for name in Account.model_fields.keys() - {"id", "user_id", "bot_id", "cuid", "domestic"}:
+            setattr(account, name, getattr(saved, name))
+        self._ensure_token_usable(account)
 
     @staticmethod
     def _ensure_token_usable(account: Account) -> None:
@@ -530,11 +514,7 @@ class Service:
             raise AuthenticationError(command_hint("新登录凭据已保存，尚待验证；请发送 wt恢复 继续验证。"))
 
     async def _local_or_refresh(self, account: Account, *, touch_activity: bool = False) -> UserInfo:
-        saved = await Store.account(account.id)
-        if saved is None:
-            raise WuwaError("绑定的账号数据缺失，请重新绑定。")
-        self._apply_saved_account(account, saved)
-        self._ensure_token_usable(account)
+        await self._reload_account(account)
         info = UserInfo.parse_saved(account.info)
         if info is not None:
             now = time.time()
@@ -622,11 +602,7 @@ class Service:
 
     async def refresh(self, account: Account, *, fresh: bool = False, force_remote: bool = False) -> UserInfo:
         # 调用方进入账号锁前可能已读取绑定，锁内以数据库中最新 token 和本地快照为准。
-        saved = await Store.account(account.id)
-        if saved is None:
-            raise WuwaError("绑定的账号数据缺失，请重新绑定。")
-        self._apply_saved_account(account, saved)
-        self._ensure_token_usable(account)
+        await self._reload_account(account)
         try:
             info = await self.api.me(account.token, fresh=fresh)
         except ApiError as error:
@@ -1312,120 +1288,6 @@ class Service:
         if task is not None and task.remaining() <= 0:
             raise Expired
 
-    async def add_clicks(
-        self,
-        account: Account,
-        number: int,
-        task: ChestTask | None = None,
-        current_info: UserInfo | None = None,
-    ) -> tuple[UserInfo, int, str]:
-        before = current_info if current_info is not None else await self._local_or_refresh(account)
-        if not account.plugin_device:
-            raise DeviceRequired(self._device_hint(account))
-        self.check_deadline(task)
-        if self.closing:
-            if task is not None:
-                raise OperationStopped
-            return before, 0, "插件正在重新加载，本次未提交点击。"
-        target = before.total_click_count + number
-        room = str(before.room_no or before.id)
-        problem = ""
-        submission_error = None
-        need_sync_retry = False
-        try:
-            ack, synced = await self.api.set_clicks(
-                account.token, target, task.expires_at if task is not None else None, room=room
-            )
-            base_info = synced.merge_saved(account.info) if synced is not None else before
-            if ack in CODE_OK:
-                after = base_info.model_copy(update={"total_click_count": max(base_info.total_click_count, target)})
-                account.info = after.model_dump_json()
-                account.verified_at = time.time()
-                await Store.save(account)
-                return after, after.total_click_count - before.total_click_count, ""
-            if ack == 80022:
-                need_sync_retry = True
-            else:
-                problem = str(ApiError(ack))
-        except OperationStopped as error:
-            if task is not None:
-                raise
-            return before, 0, str(error)
-        except ApiError as error:
-            if error.is_auth:
-                await self.expire_account(account)
-                raise AuthenticationError(command_hint(TOKEN_EXPIRED_MESSAGE)) from None
-            if error.is_device_sleep:
-                await self.mark_sleeping(account)
-                if error.click_sent:
-                    raise DeviceRequired("点击已发送后连接休眠，结果未确认，请恢复后先核对次数。") from None
-                raise
-            if error.is_ambiguous_auth:
-                raise
-            if task is not None and error.code == 10014:
-                raise
-            if error.code == 80022:
-                need_sync_retry = True
-            else:
-                problem = str(error)
-        except (NetworkError, DataError) as error:
-            submission_error = error
-            problem = str(error)
-        # 本地点击快照落后触发 80022 或异常时回读服务端真实值；保留单调合并避免冲掉刚推进的本地冷却。
-        after = await self.refresh(account, fresh=True)
-        if need_sync_retry:
-            if task is not None and after.remaining >= CHEST_CLICK_COST:
-                return after, after.total_click_count - before.total_click_count, ""
-            self.check_deadline(task)
-            retry_target = after.total_click_count + number
-            try:
-                ack2, synced2 = await self.api.set_clicks(
-                    account.token,
-                    retry_target,
-                    task.expires_at if task is not None else None,
-                    room=str(after.room_no or after.id),
-                )
-                if ack2 in CODE_OK:
-                    merged2 = synced2.merge_saved(account.info) if synced2 is not None else after
-                    updated = merged2.model_copy(
-                        update={"total_click_count": max(merged2.total_click_count, retry_target)}
-                    )
-                    account.info = updated.model_dump_json()
-                    account.verified_at = time.time()
-                    await Store.save(account)
-                    return updated, updated.total_click_count - before.total_click_count, ""
-                problem = str(ApiError(ack2))
-            except OperationStopped as error:
-                if task is not None:
-                    raise
-                return after, after.total_click_count - before.total_click_count, str(error)
-            except ApiError as error:
-                if error.is_auth:
-                    await self.expire_account(account)
-                    raise AuthenticationError(command_hint(TOKEN_EXPIRED_MESSAGE)) from None
-                if error.is_device_sleep:
-                    await self.mark_sleeping(account)
-                    if error.click_sent:
-                        raise DeviceRequired("点击已发送后连接休眠，结果未确认，请恢复后先核对次数。") from None
-                    raise
-                if error.is_ambiguous_auth:
-                    raise
-                if task is not None and error.code == 10014:
-                    raise
-                problem = str(error)
-            except (NetworkError, DataError) as error:
-                submission_error = error
-                problem = str(error)
-                if not isinstance(error, UpstreamUnavailableError):
-                    try:
-                        after = await self.refresh(account, fresh=True)
-                    except WuwaError:
-                        pass
-        delta = after.total_click_count - before.total_click_count
-        if task is not None and submission_error is not None and after.remaining < CHEST_CLICK_COST:
-            raise submission_error
-        return after, delta, problem
-
     async def increase(
         self,
         event: Event,
@@ -1441,16 +1303,7 @@ class Service:
             async with self.heavy_operation(
                 event, "增加次数", on_started, request_scope=request_scope if request_scope is not None else local_scope
             ) as (_, account):
-                try:
-                    synced = await self._local_or_refresh(account)
-                    if account.device_sleeping and account.plugin_device:
-                        synced = await self._activate_session(account)
-                    info, delta, problem = await self.add_clicks(account, number, current_info=synced)
-                except ApiError as error:
-                    if not error.is_device_sleep or error.click_sent or activation_note.get():
-                        raise
-                    synced = await self._activate_session(account)
-                    info, delta, problem = await self.add_clicks(account, number, current_info=synced)
+                info, delta, problem = await click_service.add_clicks(self, account, number)
             self.wake_notices()
             hint = f"提示：{problem}（已同步最新累计值）" if problem else ""
             try:
@@ -1750,12 +1603,45 @@ class Service:
         self.wake_notices()
         return answer
 
+    async def _recovery_candidate(self, account: Account, owner_id: str) -> LoginData:
+        """优先继续验证已签发凭据，只有没有候选时才使用本人的 SDK。"""
+        if account.pending_login:
+            return LoginData.model_validate_json(account.pending_login)
+        if account.token_state == "recovering":
+            return LoginData(
+                token=account.token, device_id=account.device_id or None, expire_time=account.token_expires_at
+            )
+        if not account.can_recover(owner_id):
+            raise AuthenticationError(self.expired_message(account, owner_id))
+        sdk = SdkLogin(
+            token=account.sdk_token,
+            cuid=account.cuid,
+            sdk_openid=account.sdk_openid,
+            username=account.sdk_username,
+        )
+        try:
+            roles = await self.api.login_roles(sdk)
+            token = await self.api.exchange_sdk_token(sdk, roles.domestic_role, roles.channelId, device_key=account.id)
+        except ApiError as error:
+            if error.code == 10024:
+                account.clear_sdk()
+                await Store.save(account)
+                raise AuthenticationError(command_hint("SDK 凭据已被拒绝，请重新发送 wt登录。")) from None
+            raise
+        # 旧凭据仍可用时单独暂存候选。重启后只继续验证，不重复签发。
+        if account.token_state == "expired":
+            if account.token and account.token != token.token:
+                self.api.retire_token(account.token)
+            account.set_session(token.token, "plugin", token.device_id or "", 0)
+            account.token_state = "recovering"
+        account.pending_login = token.model_dump_json()
+        await Store.save(account)
+        return token
+
     async def _recover_locked(
         self, event: Event, binding: Binding, account: Account, task: ChestTask | None, *, nightly: bool = False
     ) -> str:
         """调用方持有用户锁和账号锁。定时检查只恢复因鉴权或设备休眠暂停的原任务。"""
-        pending = account.token_state == "recovering"
-        exchanged = pending or bool(account.pending_login)
         activated = False
         deadline = 0.0
         info = None
@@ -1765,7 +1651,7 @@ class Service:
         migrate = (can_migrate and (not nightly or sleeping)) or (
             account.renew_unsupported and account.can_recover(binding.id)
         )
-        if not exchanged and not migrate and account.token_state != "expired":
+        if not account.pending_login and not migrate and account.token_state not in ("recovering", "expired"):
             try:
                 info, deadline, activated = await recover_device(
                     self.api,
@@ -1788,87 +1674,35 @@ class Service:
                     await self.expire_account(account, notify=False)
                 else:
                     raise
-        candidate = LoginData.model_validate_json(account.pending_login) if account.pending_login else None
-        if pending and not candidate:
-            candidate = LoginData(
-                token=account.token, device_id=account.device_id or None, expire_time=account.token_expires_at
-            )
-        if info is None and candidate is None:
-            if not account.can_recover(binding.id):
-                raise AuthenticationError(self.expired_message(account, binding.id))
-            sdk = SdkLogin(
-                token=account.sdk_token,
-                cuid=account.cuid,
-                sdk_openid=account.sdk_openid,
-                username=account.sdk_username,
-            )
-            try:
-                roles = await self.api.login_roles(sdk)
-                role = next(
-                    (
-                        item
-                        for item in roles.items
-                        if str(item.playerId).isdigit() and int(item.playerId) > 0 and item.serverId == CN_SERVER_ID
-                    ),
-                    None,
-                )
-                token = await self.api.exchange_sdk_token(sdk, role, roles.channelId, device_key=account.id)
-            except ApiError as error:
-                if error.code == 10024:
-                    account.clear_sdk()
-                    await Store.save(account)
-                    raise AuthenticationError(command_hint("SDK 凭据已被拒绝，请重新发送 wt登录。")) from None
-                raise
-            candidate = token
-            exchanged = True
-            # 旧凭据仍可用时单独暂存候选。重启后只继续验证，不重复签发。
-            if account.token_state == "expired":
-                if account.token and account.token != token.token:
-                    self.api.retire_token(account.token)
-                account.set_session(token.token, "plugin", token.device_id or "", 0)
-                account.token_state = "recovering"
-            account.pending_login = candidate.model_dump_json()
-            await Store.save(account)
-        if candidate:
+        exchanged = info is None
+        if info is None:
+            candidate = await self._recovery_candidate(account, binding.id)
             expected = await self.api.device.for_account(account.id)
             try:
-                info, deadline, activated = await recover_device(
+                info, deadline, activated, device_id = await verify_login(
                     self.api,
                     candidate.token,
                     account.cuid,
-                    account.domestic,
-                    device_key=account.id,
-                    device_id=expected,
+                    expected,
+                    candidate.device_id or "",
                     allow_activate=account.token_source == "plugin" or bool(account.pending_login),
-                    login_inactive=candidate.is_active == 0,
+                    inactive=candidate.is_active == 0,
                 )
-                if (
-                    str(info.cuid) != account.cuid
-                    or info.is_domestic not in (None, account.domestic)
-                    or str(info.server_id) not in ("0", CN_SERVER_ID)
-                ):
-                    raise DataError("恢复结果的账号或区服不一致，未替换原会话。")
-            except ApiError as error:
-                if not error.is_auth:
+            except NetworkError:
+                return command_hint("新凭据已暂存，验证未完成，请发送 wt恢复 继续验证。")
+            except (ApiError, DataError) as error:
+                if isinstance(error, ApiError) and not error.invalid_login_candidate:
                     raise
                 self.api.retire_token(candidate.token)
                 account.pending_login = ""
                 if account.token_state == "recovering":
                     account.token_state = "expired"
                 await Store.save(account)
-                raise AuthenticationError(command_hint("新凭据被拒绝，请稍后发送 wt恢复。")) from None
-            except NetworkError:
-                return command_hint("新凭据已暂存，验证未完成，请发送 wt恢复 继续验证。")
-            except DataError:
-                self.api.retire_token(candidate.token)
-                account.pending_login = ""
-                if account.token_state == "recovering":
-                    account.token_state = "expired"
-                await Store.save(account)
+                if isinstance(error, ApiError):
+                    raise AuthenticationError(
+                        command_hint(f"新凭据被拒绝（{error.code}），请稍后发送 wt恢复。")
+                    ) from None
                 raise
-            device_id = candidate.device_id or ""
-            if info.active_device_id == expected or info.device_id == expected:
-                device_id = expected
             previous_token = account.token
             try:
                 expires = deadline or token_expiry(candidate.expire_time)
@@ -1877,7 +1711,6 @@ class Service:
             account.set_session(candidate.token, "plugin", device_id, expires)
             if previous_token and previous_token != account.token:
                 self.api.retire_token(previous_token)
-        assert info is not None
         if deadline:
             account.token_expires_at = deadline
             account.token_renew_after = 0
@@ -1963,12 +1796,15 @@ class Service:
         except FileNotFoundError:
             return None
 
+    def _pending_writes(self) -> PendingWrites:
+        return PendingWrites(
+            opens=[item for items in self._pending_opens.values() for item in items],
+            synthesis=list(self._pending_synthesis.values()),
+        )
+
     async def save_pending_writes(self) -> None:
         async with self._pending_write_lock:
-            payload = PendingWrites(
-                opens=[item for items in self._pending_opens.values() for item in items],
-                synthesis=list(self._pending_synthesis.values()),
-            )
+            payload = self._pending_writes()
             try:
                 if not payload.opens and not payload.synthesis:
                     await asyncio.to_thread(self._remove_pending_file, self._pending_path)
@@ -1983,31 +1819,28 @@ class Service:
         async with self._pending_write_lock:
             try:
                 raw = await asyncio.to_thread(self._read_pending_file, self._pending_path)
-                if raw is None:
-                    return
-                payload = PendingWrites.model_validate_json(raw)
+                if raw is not None:
+                    self._merge_pending_writes(PendingWrites.model_validate_json(raw))
             except ValidationError as error:
                 fields = "、".join(
                     f"{'.'.join(str(part) for part in entry['loc']) or 'payload'}:{entry['type']}"
                     for entry in error.errors(include_input=False, include_context=False, include_url=False)
                 )
                 logger.error(f"[WuwaTappoUID] 待补写队列文件格式异常，已忽略损坏数据：{fields}", exc_info=False)
-                return
             except OSError as error:
                 logger.error(f"[WuwaTappoUID] 待补写队列文件读取失败：{type(error).__name__}", exc_info=False)
-                return
-        for item in payload.opens:
-            bucket = self._pending_opens.setdefault(item.account_id, [])
-            if all(existing.id != item.id for existing in bucket):
-                bucket.append(item)
-        for item in payload.synthesis:
-            self._pending_synthesis.setdefault(item.id, item)
+
+        # 热重载快照与磁盘记录已合并。只迁移能对应到原任务的旧共享账号回执。
+        legacy_keys = [key for key in self._pending_opens if key.count(":") == 1]
+        if legacy_keys:
+            routes = {(t.run_id, t.subscription_id): t.account_id for t in await Store.active_tasks()}
+            for key in legacy_keys:
+                for item in self._pending_opens.pop(key):
+                    item.account_id = routes.get((item.run_id, item.subscription_id), key)
+                    self._pending_opens.setdefault(item.account_id, []).append(item)
 
     def export_pending_writes(self) -> JsonValue:
-        return PendingWrites(
-            opens=[item for items in self._pending_opens.values() for item in items],
-            synthesis=list(self._pending_synthesis.values()),
-        ).model_dump(mode="json")
+        return self._pending_writes().model_dump(mode="json")
 
     def import_pending_writes(self, data: JsonValue) -> None:
         if not isinstance(data, dict):
@@ -2017,6 +1850,9 @@ class Service:
         except ValidationError:
             logger.warning("[WuwaTappoUID] 忽略格式不兼容的待补写快照。")
             return
+        self._merge_pending_writes(payload)
+
+    def _merge_pending_writes(self, payload: PendingWrites) -> None:
         for item in payload.opens:
             bucket = self._pending_opens.setdefault(item.account_id, [])
             if all(existing.id != item.id for existing in bucket):
@@ -2105,7 +1941,7 @@ class Service:
     async def open_side(self, account: Account, task: ChestTask, side: Side, info: UserInfo) -> UserInfo:
         supplement = ""
         if info.remaining < CHEST_CLICK_COST:
-            info, delta, problem = await self.add_clicks(account, AUTO_CLICKS, task, info)
+            info, delta, problem = await click_service.add_clicks(self, account, AUTO_CLICKS, task, info)
             supplement = f"自动补充 {AUTO_CLICKS} 点击后实际变化 {delta:+d}" + (f"，{problem}" if problem else "")
             if info.remaining < CHEST_CLICK_COST:
                 raise ClicksUnavailable(supplement)
@@ -2120,7 +1956,7 @@ class Service:
                 raise
             except ApiError as error:
                 if error.code == 70005 and attempt == 0 and not supplement:
-                    info, delta, problem = await self.add_clicks(account, AUTO_CLICKS, task, info)
+                    info, delta, problem = await click_service.add_clicks(self, account, AUTO_CLICKS, task, info)
                     supplement = f"自动补充 {AUTO_CLICKS} 点击后实际变化 {delta:+d}" + (
                         f"，{problem}" if problem else ""
                     )
@@ -2329,19 +2165,13 @@ class Service:
                 interrupted = True
                 task.status = "paused"
                 task.pause_reason = "clicks"
+                task.recovery_pending = False
                 task.paused_at = None
                 task.next_check = task.expires_at
                 await self.failures.success("check:" + key)
                 await Store.save(
                     task,
-                    Notice(
-                        subscription_id=task.subscription_id,
-                        account_id=key,
-                        text=(
-                            f"剩余点击不足，自动开箱已暂停（{error}）。\n"
-                            f"请发送 {command_prefix()}增加次数 补足后，再发送 {command_prefix()}恢复。"
-                        ),
-                    ),
+                    Notice(subscription_id=task.subscription_id, account_id=key, text=str(error)),
                 )
                 saved_state = self._task_state(task)
             except UpstreamUnavailableError as error:
@@ -2482,13 +2312,9 @@ class Service:
             task = await Store.task(key)
             if task is not None and task.status in ("active", "paused"):
                 account = await Store.account(task.account_id)
-                if account is not None and account.token_state == "expired":
-                    if task.status == "active":
-                        task.status = "paused"
-                        task.pause_reason = "auth"
-                        task.next_check = task.expires_at
-                        await Store.save(task)
-                    self.schedule(task)
+                if account is not None and account.token_state == "expired" and task.status == "active":
+                    # 旧共享绑定拆分后保留了运行中的任务，首次启动也按原策略暂停、通知或排队恢复。
+                    await self.expire_account(account)
                     return
                 changed = False
                 if task.status == "active" and (

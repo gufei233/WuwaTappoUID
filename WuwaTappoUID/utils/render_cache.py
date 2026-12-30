@@ -21,6 +21,7 @@ T = TypeVar("T")
 class LocalImage:
     path: Path
     revision: int
+    tile_dir: Path | None = None
 
 
 @dataclass(frozen=True)

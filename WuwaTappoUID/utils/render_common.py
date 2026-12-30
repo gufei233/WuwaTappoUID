@@ -460,10 +460,6 @@ def header(
     )
 
 
-def heading(canvas: Image.Image, draw: ImageDraw.ImageDraw, top: float, title: str, width: int = WIDTH) -> None:
-    _draw_heading_pill(canvas, draw, width / 2.0, top, title, line_left=PAD_X, line_right=width - PAD_X)
-
-
 def progress_box(
     canvas: Image.Image, draw: ImageDraw.ImageDraw, top: float, rows: list[Progress], width: int = WIDTH
 ) -> None:

@@ -15,7 +15,7 @@ from PIL import Image
 from pydantic import BaseModel, ValidationError
 
 from .api import JSON, Download, WuwaAPI, parse
-from .command_text import command_hint
+from .atlas_tiles import prune_tiles
 from .item_image import render_tile
 from .render_cache import RenderConfig, render_in_thread
 from .schema import (
@@ -84,6 +84,7 @@ class Resources:
         self.manifest_host_path = root / "appearance_asset_host.json"
         self.state_path = root / "resource_state.json"
         self.raw_dir = root / "item_originals"
+        self.atlas_tile_dir = root / "atlas_tiles"
         self.image_dir = root / "item_images"
         self.dictionary: Dictionary | None = None
         self.manifest: AssetManifest | None = None
@@ -234,6 +235,7 @@ class Resources:
         messages = []
         meta_changed = False
         updated = skipped = failed = deferred = cooldown = permanent_failed = 0
+        urls: set[str] = set()
         host = self.assets_host
         try:
             activity = parse(Activity, await self.api.request("/api/common/activity-config", "GET"))
@@ -275,6 +277,8 @@ class Resources:
                 raise DataError("远端物品图清单为空。")
             await self._commit_json(url, self.manifest_path, response)
             self.manifest = fresh_manifest
+            if host != self.state.assets_host:
+                meta_changed = True
             self.state.assets_host = host
             meta_changed = meta_changed or not response.not_modified
             messages.append(
@@ -323,7 +327,10 @@ class Resources:
                 raise
             except (WuwaError, OSError) as error:
                 problems.append(self._error("图鉴目录更新", error))
-            updated, skipped, failed, deferred, repaired, cooldown, permanent_failed = await self._sync_images(force)
+            urls = {self._image_url(rel) for rel in self.manifest.image_urls()}
+            updated, skipped, failed, deferred, repaired, cooldown, permanent_failed = await self._sync_images(
+                force, urls
+            )
             detail = (
                 f"物品图：下载 {updated}（损坏修复 {repaired}），跳过 {skipped}，失败 {failed}，待补齐 {deferred}"
                 + (f"，冷却待重试 {cooldown}" if cooldown else "")
@@ -341,17 +348,13 @@ class Resources:
         except OSError:
             problems.append("资源索引写入失败，下次更新将重新核对。")
         if not problems and self.manifest is not None:
-            urls = (
-                *self.manifest.images().values(),
-                *self.manifest.body_images().values(),
-                *self.manifest.head_images().values(),
-                *self.manifest.sleep_head_images().values(),
-            )
-            keep = {self._raw_path(self._image_url(relative)).name for relative in urls}
+            keep = {self._raw_path(url).name for url in urls}
             async with self.raw_cache_lock:
                 await self.disk(self.prune_files, self.raw_dir, keep=keep)
+            await self.disk(prune_tiles, self.atlas_tile_dir, {name.removesuffix(".png") for name in keep})
         self._needs_retry = bool(problems)
-        self.revision += 1
+        if force or meta_changed or updated > 0:
+            self.revision += 1
         mode = "强制资源更新" if force else "资源增量更新"
         if (
             compact_log
@@ -392,20 +395,11 @@ class Resources:
         # 清单 URL 带版本参数；地址或版本变化就对应新文件，未变化的图片直接复用。
         return self.raw_dir / f"{hashlib.sha256(url.encode()).hexdigest()}.png"
 
-    async def _sync_images(self, force: bool) -> tuple[int, int, int, int, int, int, int]:
-        assert self.manifest is not None
-        images = (
-            *self.manifest.images().values(),
-            *self.manifest.body_images().values(),
-            *self.manifest.head_images().values(),
-            *self.manifest.sleep_head_images().values(),
-        )
-        urls = sorted({self._image_url(relative) for relative in images})
-        url_set = set(urls)
+    async def _sync_images(self, force: bool, urls: set[str]) -> tuple[int, int, int, int, int, int, int]:
         if force:
             self.state.failed_urls.clear()
         else:
-            self.state.failed_urls = {url: entry for url, entry in self.state.failed_urls.items() if url in url_set}
+            self.state.failed_urls = {url: entry for url, entry in self.state.failed_urls.items() if url in urls}
         semaphore = asyncio.Semaphore(4)
         consecutive_failures = 0
 
@@ -460,7 +454,7 @@ class Resources:
                         logger.warning("[WuwaTappoUID] 资源站连续失败达到上限，本轮剩余图片等待后续补齐。")
                     return "failed"
 
-        tasks = [asyncio.create_task(sync(url)) for url in urls]
+        tasks = [asyncio.create_task(sync(url)) for url in sorted(urls)]
         try:
             results = await asyncio.gather(*tasks)
         except BaseException:
@@ -515,36 +509,6 @@ class Resources:
             temp.unlink(missing_ok=True)
             raise
 
-    def _character_entry(self, character: DesktopCharacter) -> AssetEntry:
-        manifest = self.manifest
-        if manifest is None:
-            raise DataError(command_hint("桌宠头像资源清单尚未加载，请发送 wt更新资源 后重试。"))
-        key = str(character.id)
-        if key not in manifest.character_skin and key in manifest.character_skin_atlas:
-            key = str(manifest.character_skin_atlas[key].height_light_id)
-        entry = manifest.character_skin.get(key)
-        if entry is None and self.catalog is not None and character.name:
-            name = character.name.removesuffix(".png")
-            item = next(
-                (
-                    item
-                    for item in self.catalog.items
-                    if item.asset_type == "character_skin"
-                    and item.asset_name is not None
-                    and item.asset_name.removesuffix(".png") == name
-                ),
-                None,
-            )
-            if item is not None:
-                entry = manifest.character_skin.get(str(item.asset_id))
-        if entry is None:
-            raise DataError(command_hint("当前桌宠角色未出现在资源清单中，请发送 wt更新资源 后重试。"))
-        return entry
-
-    async def character_head(self, character: DesktopCharacter, *, sleeping: bool = False) -> bytes:
-        async with self.raw_cache_lock:
-            return await self._character_head(character, sleeping=sleeping)
-
     @staticmethod
     def _read_optional(path: Path) -> bytes | None:
         try:
@@ -565,22 +529,7 @@ class Resources:
             return None
         return raw
 
-    async def _character_head(self, character: DesktopCharacter, *, sleeping: bool = False) -> bytes:
-        """只读本地头像；休眠优先使用闭眼 head2，缺失时依次回退 head1 与主图。"""
-        entry = self._character_entry(character)
-        images: list[str] = []
-        if sleeping and entry.head2 is not None:
-            images.append(entry.head2.url)
-        if entry.head1 is not None:
-            images.append(entry.head1.url)
-        images.append(entry.url)
-        for relative in images:
-            raw = await self._read_verified_relative(relative)
-            if raw is not None:
-                return raw
-        raise DataError(command_hint("本地角色图片尚未缓存，请发送 wt更新资源 补齐。"))
-
-    def _resolve_asset_entry(self, asset: DesktopAsset, kind: str) -> tuple[str, AssetEntry] | None:
+    def _resolve_asset_entry(self, asset: DesktopAsset, kind: str) -> AssetEntry | None:
         manifest = self.manifest
         if manifest is None:
             return None
@@ -595,7 +544,7 @@ class Resources:
             key = str(atlas[key].height_light_id)
         entry = primary.get(key)
         if entry is not None:
-            return key, entry
+            return entry
         if self.catalog is not None and asset.name:
             target = asset.name.removesuffix(".png")
             catalog_kind = "character" if kind == "character_skin" else kind
@@ -610,10 +559,7 @@ class Resources:
                 None,
             )
             if matched is not None:
-                resolved_key = str(matched.asset_id)
-                resolved_entry = primary.get(resolved_key)
-                if resolved_entry is not None:
-                    return resolved_key, resolved_entry
+                return primary.get(str(matched.asset_id))
         return None
 
     async def character_layers(
@@ -621,11 +567,10 @@ class Resources:
     ) -> tuple[bytes | None, bytes | None, tuple[float, float]]:
         """只读本地桌宠角色分层：(头部/主图, 身体前爪, 配件偏移)；未更新 body1 时自动回退完整主图。"""
         async with self.raw_cache_lock:
-            resolved = self._resolve_asset_entry(character, "character_skin")
-            if resolved is None:
+            entry = self._resolve_asset_entry(character, "character_skin")
+            if entry is None:
                 offset = (float(character.x or 0.0), float(character.y or 0.0))
                 return None, None, offset
-            _, entry = resolved
             offset = (entry.offset_x, entry.offset_y)
             body = await self._read_verified_relative(entry.body1.url) if entry.body1 is not None else None
             if sleeping and entry.head2 is not None:
@@ -648,10 +593,9 @@ class Resources:
     async def desktop_asset_image(self, asset: DesktopAsset, kind: str) -> bytes | None:
         """只读本地配件或表情原图，缺失时返回 None。"""
         async with self.raw_cache_lock:
-            resolved = self._resolve_asset_entry(asset, kind)
-            if resolved is None:
+            entry = self._resolve_asset_entry(asset, kind)
+            if entry is None:
                 return None
-            _, entry = resolved
             return await self._read_verified_relative(entry.url)
 
     async def item_image(self, asset_id: str | int, rarity: str) -> bytes | None:

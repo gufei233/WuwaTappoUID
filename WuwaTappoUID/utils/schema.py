@@ -86,6 +86,10 @@ class ApiError(WuwaError):
         return self.code in CODE_TOKEN_INVALID
 
     @property
+    def invalid_login_candidate(self) -> bool:
+        return self.is_auth or self.code in (12003, 12005, 12006, 12009)
+
+    @property
     def is_ambiguous_auth(self) -> bool:
         return self.code == 90002 or (self.code is None and self.http_status in (401, 403))
 
@@ -142,7 +146,10 @@ class DeviceRequired(WuwaError):
 
 
 class ClicksUnavailable(WuwaError):
-    """自动补充点击后仍无法开箱，交给用户处理。"""
+    """点击不足且需要用户介入。"""
+
+    def __init__(self, detail: str, hint: str = "请发送 wt增加次数 补足后，再发送 wt恢复。"):
+        super().__init__(f"剩余点击不足，自动开箱已暂停（{detail}）。\n" + command_hint(hint))
 
 
 class Expired(Exception):
@@ -334,6 +341,13 @@ class RoleQuery(BaseModel):
     items: list[RoleInfo] = []
     channelId: int | str | None = None
 
+    @property
+    def domestic_role(self) -> RoleInfo | None:
+        for role in self.items:
+            if role.serverId == CN_SERVER_ID and str(role.playerId).isdigit() and int(role.playerId) > 0:
+                return role
+        return None
+
 
 # 鸣潮服务器编号，取自 XutheringWavesUID 的 SERVER_ID / NET_SERVER_ID_MAP。
 CN_SERVER_ID = "76402e5b20be2c39f095a152090afddc"
@@ -376,14 +390,11 @@ class AssetManifest(BaseModel):
             for asset_id, entry in group.items()
         }
 
-    def body_images(self) -> dict[str, str]:
-        return {asset_id: entry.body1.url for asset_id, entry in self.character_skin.items() if entry.body1 is not None}
-
-    def head_images(self) -> dict[str, str]:
-        return {asset_id: entry.head1.url for asset_id, entry in self.character_skin.items() if entry.head1 is not None}
-
-    def sleep_head_images(self) -> dict[str, str]:
-        return {asset_id: entry.head2.url for asset_id, entry in self.character_skin.items() if entry.head2 is not None}
+    def image_urls(self) -> set[str]:
+        urls = set(self.images().values())
+        for entry in self.character_skin.values():
+            urls.update(layer.url for layer in (entry.body1, entry.head1, entry.head2) if layer is not None)
+        return urls
 
     def lookup(self, asset_id: str) -> str:
         for group in (self.character_skin, self.accessory, self.emote):

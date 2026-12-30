@@ -21,6 +21,7 @@ from .render_common import (
     asset,
     background,
     draw_text,
+    ellipsize,
     header,
     rounded_mask,
     runs,
@@ -1031,11 +1032,10 @@ def render_account(
         draw,
         rx + rw - 16,
         ty + 15,
-        subscription_text,
+        ellipsize(subscription_text, 13, rx + rw - pill_right - 24),
         13,
         SOFT,
         align="right",
-        limit=max(76.0, rx + rw - 16 - pill_right - 8),
     )
     if task is not None and state in ("运行中", "已暂停"):
         text(

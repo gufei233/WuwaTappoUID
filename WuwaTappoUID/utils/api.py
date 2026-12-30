@@ -21,9 +21,7 @@ from .devices import DEVICE_NAME, PLATFORM, DeviceIdentity
 from .diagnostics import measure
 from .schema import (
     BASE,
-    CODE_DEVICE_SLEEP,
     CODE_OK,
-    CODE_TOKEN_INVALID,
     ORIGIN,
     UA,
     UPSTREAM_ALERT_SECONDS,
@@ -335,9 +333,6 @@ class WuwaAPI:
         activity = self._requests.get(key)
         if activity is not None and not activity.lock.locked():
             self._requests.pop(key, None)
-
-    def _mark_click_sent(self, token: str) -> None:
-        self.account_requests(token).last_click_at = time.monotonic()
 
     @asynccontextmanager
     async def account_request(
@@ -724,13 +719,11 @@ class WuwaAPI:
 
     async def set_clicks(
         self, token: str, total: int, expires_at: float | None = None, *, room: str = ""
-    ) -> tuple[int, UserInfo | None]:
+    ) -> UserInfo | None:
         async with self.token_use(token):
             return await self._set_clicks(token, total, expires_at, room=room)
 
-    async def _set_clicks(
-        self, token: str, total: int, expires_at: float | None, *, room: str = ""
-    ) -> tuple[int, UserInfo | None]:
+    async def _set_clicks(self, token: str, total: int, expires_at: float | None, *, room: str = "") -> UserInfo | None:
         """重连时仍提交同一个目标累计值；回读已达到目标就不再发送。"""
         await self.ensure_available()
         self._check_upstream_window()
@@ -742,31 +735,32 @@ class WuwaAPI:
             synced = await self.me(token)
             self._socket_rooms[key] = str(synced.room_no or synced.id)
         attempted = False
+        sent = False
         rate_retries = 0
 
-        async def submit() -> int:
+        def mark_sent() -> None:
+            nonlocal sent
+            sent = True
+            self.account_requests(token).last_click_at = time.monotonic()
+
+        async def submit() -> None:
             nonlocal attempted, rate_retries, synced
             if attempted:
                 synced = await self.me(token, fresh=True)
                 if synced.total_click_count >= total:
-                    return 0
+                    return
             if expires_at is not None and time.time() >= expires_at:
                 raise Expired
             attempted = True
             while True:
                 try:
                     async with self.account_request(token, clicks=True, expires_at=expires_at):
-                        code = await self._set_clicks_once(token, total, expires_at)
-                    if code in (80013, 90002, *CODE_DEVICE_SLEEP):
-                        raise ApiError(code, path="/socket.io:cr")
-                    return code
+                        await self._set_clicks_once(token, total, expires_at, mark_sent)
+                    return
                 except ApiError as error:
                     if error.is_ambiguous_auth:
                         try:
                             await self.me(token, fresh=True)
-                        except ApiError as probe:
-                            probe.click_sent = error.click_sent
-                            raise
                         except NetworkError:
                             raise error from None
                     if error.code != 80013 or rate_retries >= CLICK_RATE_RETRIES:
@@ -776,10 +770,17 @@ class WuwaAPI:
                         f"[WuwaTappoUID] 增加次数返回80013，等待30秒后重试（{rate_retries}/{CLICK_RATE_RETRIES}）。"
                     )
 
-        code = await retry_network(submit, "点击连接")
-        return code, synced
+        try:
+            await retry_network(submit, "点击连接")
+        except ApiError as error:
+            # 重连、回读和握手共用同一提交状态，不能用最后一次连接判断能否重新加次数。
+            error.click_sent = sent
+            raise
+        return synced
 
-    async def _set_clicks_once(self, token: str, total: int, expires_at: float | None) -> int:
+    async def _set_clicks_once(
+        self, token: str, total: int, expires_at: float | None, mark_sent: Callable[[], None]
+    ) -> None:
         await self.ensure_available()
         if self.stopping:
             raise OperationStopped
@@ -831,8 +832,9 @@ class WuwaAPI:
                                 raise Expired
                             if self.stopping:
                                 raise OperationStopped
+                            # 写入途中断线也无法断定服务端未收到。
+                            mark_sent()
                             await ws.send_str("421" + json.dumps(["cr", {"num": total}], separators=(",", ":")))
-                            self._mark_click_sent(token)
                             sent_clicks = True
                         elif message.startswith("42"):
                             start = message.find("[")
@@ -843,9 +845,7 @@ class WuwaAPI:
                                 body = event[1]
                                 fd_code = body.get("c") if isinstance(body, dict) else None
                                 if isinstance(fd_code, int) and not isinstance(fd_code, bool):
-                                    error = ApiError(fd_code, path="/socket.io:fd")
-                                    error.click_sent = sent_clicks
-                                    raise error
+                                    raise ApiError(fd_code, path="/socket.io:fd")
                         elif message.startswith("43") and sent_clicks:
                             # 部分服务端在 43 后携带 ACK id，正文从 [ 或 { 开始。
                             starts = [i for i in (message.find("["), message.find("{")) if i >= 0]
@@ -865,9 +865,9 @@ class WuwaAPI:
                             ):
                                 raise DataError("点击确认帧格式已变化。")
                             code = body["c"]
-                            if code in CODE_TOKEN_INVALID:
+                            if code not in CODE_OK:
                                 raise ApiError(code, path="/socket.io:cr")
-                            return code
+                            return
         except ApiError as error:
             if error.path == "/socket.io:connect":
                 self._record_upstream_success()

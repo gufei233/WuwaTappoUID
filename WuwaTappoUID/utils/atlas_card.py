@@ -3,28 +3,23 @@
 import io
 import math
 from dataclasses import dataclass
-from functools import cache
 
-from gsuid_core.logger import logger
-from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageOps
+from PIL import Image, ImageDraw, ImageOps
 
-from .command_text import command_text
-from .render_cache import LocalImage, images
+from .atlas_tiles import prepare_tiles
+from .render_cache import LocalImage
 from .render_common import (
     BG,
     BROWN,
     SOFT,
     Header,
     Progress,
-    asset,
     background,
     composite,
     draw_text,
     ellipsize,
     footer,
     header,
-    image_key,
-    prepared_sprite,
     progress_box,
     s,
 )
@@ -58,43 +53,19 @@ class AtlasGroup:
     total: int
 
 
-@cache
-def tile_background(rarity: str) -> Image.Image:
-    return asset(f"tile_{rarity}.webp").resize((s(86), s(76)), Image.Resampling.LANCZOS)
+_UNOWNED_BRIGHT_LUT = tuple(min(255, round(value * 1.12)) for value in range(256))
+_UNOWNED_ALPHA_LUT = tuple(round(value * 0.38) for value in range(256))
 
 
-@cache
-def tile_mask() -> Image.Image:
-    return asset("tile_mask.png").getchannel("A").resize((s(86), s(76)), Image.Resampling.LANCZOS)
-
-
-def composed_tile(item: AtlasItem, rarity: str) -> Image.Image:
-    key = ("tile", image_key(item.image) if item.image is not None else None, s(86), s(76), rarity, item.quantity > 0)
-    cached = images.get(key)
-    if cached is not None:
-        return cached
-    tile = tile_background(rarity).copy()
-    if item.image:
-        try:
-            # 图鉴保留最终小图即可，避免中间缩放图与最终图重复占用预算。
-            with prepared_sprite(item.image, s(92), s(92), retain=False) as picture:
-                tile.alpha_composite(
-                    picture, ((tile.width - picture.width) // 2, s(-4) + (s(92) - picture.height) // 2)
-                )
-        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as error:
-            logger.warning(
-                f"[WuwaTappoUID] 图鉴物品图无法读取（{type(error).__name__}），"
-                f"使用占位图；请发送 {command_text('更新资源')} 修复。"
-            )
-    tile.putalpha(ImageChops.multiply(tile.getchannel("A"), tile_mask()))
-    if item.quantity == 0:
-        gray = ImageOps.grayscale(tile).convert("RGBA")
-        gray.putalpha(tile.getchannel("A"))
-        tile.close()
-        tile = ImageEnhance.Brightness(gray).enhance(1.12)
+def _dim_tile(color_tile: Image.Image) -> Image.Image:
+    """对内存中的彩色小瓦片做查表灰化与降透，免去未拥有状态额外占一份内存缓存。"""
+    gray = ImageOps.grayscale(color_tile).point(_UNOWNED_BRIGHT_LUT)
+    alpha = color_tile.getchannel("A").point(_UNOWNED_ALPHA_LUT)
+    try:
+        return Image.merge("RGBA", (gray, gray, gray, alpha))
+    finally:
         gray.close()
-        tile.putalpha(tile.getchannel("A").point(lambda alpha: round(alpha * 0.38)))
-    return images.put(key, tile)
+        alpha.close()
 
 
 def _star_points(cx: float, cy: float, outer: float, inner: float) -> list[tuple[float, float]]:
@@ -106,10 +77,17 @@ def _star_points(cx: float, cy: float, outer: float, inner: float) -> list[tuple
     return points
 
 
-def draw_tile(canvas: Image.Image, draw: ImageDraw.ImageDraw, item: AtlasItem, x: float, y: float) -> None:
-    rarity = item.rarity if item.rarity in RARITIES else "common"
-    tile = composed_tile(item, rarity)
-    composite(canvas, tile, (s(x + 4), s(y)))
+def draw_tile(
+    canvas: Image.Image, draw: ImageDraw.ImageDraw, item: AtlasItem, tile: Image.Image, x: float, y: float
+) -> None:
+    if item.quantity > 0:
+        composite(canvas, tile, (s(x + 4), s(y)))
+    else:
+        dimmed = _dim_tile(tile)
+        try:
+            composite(canvas, dimmed, (s(x + 4), s(y)))
+        finally:
+            dimmed.close()
 
     head, _, tail = item.name.partition(" · ")
     name_color = BROWN if item.quantity else (201, 183, 164)
@@ -158,8 +136,12 @@ def render_atlas_card(
         cursor += 32
     if not groups:
         draw_text(draw, width / 2, cursor + 16, 28, "尚未收集", 18, SOFT, align="center")
+    tiles = prepare_tiles(
+        (item.image, group.rarity if group.rarity in RARITIES else "common") for group in groups for item in group.items
+    )
     for group in groups:
-        dot = DOT_COLORS.get(group.rarity, DOT_COLORS["common"])
+        rarity = group.rarity if group.rarity in RARITIES else "common"
+        dot = DOT_COLORS[rarity]
         draw.ellipse((s(40), s(cursor + 7), s(50), s(cursor + 17)), fill=dot)
         label = RARITY_LABELS.get(group.rarity, group.rarity)
         x = draw_text(draw, 56, cursor, 24, label, 20, BROWN)
@@ -167,10 +149,11 @@ def render_atlas_card(
         grid_top = cursor + 36
         for index, item in enumerate(group.items):
             row, col = divmod(index, columns)
-            draw_tile(canvas, draw, item, 36 + col * CELL_W, grid_top + row * ROW_H)
+            draw_tile(canvas, draw, item, tiles[item.image, rarity], 36 + col * CELL_W, grid_top + row * ROW_H)
         cursor = grid_top + math.ceil(len(group.items) / columns) * ROW_H + 18
     footer(draw, footer_top, width)
     output = io.BytesIO()
-    canvas.save(output, "JPEG", quality=90, optimize=True)
+    # 大画布跳过 JPEG 二次优化扫描。
+    canvas.save(output, "JPEG", quality=90)
     canvas.close()
     return output.getvalue()

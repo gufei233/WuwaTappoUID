@@ -22,7 +22,7 @@ from .database import Account, ChestRecord, ChestTask, Store, identity
 from .formatting import mask_cuid
 from .render_cache import LocalImage, render_in_thread
 from .render_common import Header, Progress
-from .reply_card import PetShowcase, TaskSnapshot, render_account, render_clicks, render_task, stamp
+from .reply_card import PetShowcase, TaskSnapshot, render_account, render_clicks, render_task
 from .resources import Resources
 from .role_names import match_series_id, resolve_roles, resolve_series
 from .schema import (
@@ -271,7 +271,11 @@ class Cards:
         if lazy:
             for item, card in zip(items, cards, strict=True):
                 path = paths.get(str(item.asset_id))
-                card.image = LocalImage(path, self.resources.revision) if path is not None else None
+                card.image = (
+                    LocalImage(path, self.resources.revision, self.resources.atlas_tile_dir)
+                    if path is not None
+                    else None
+                )
             return cards
         # 一批图片只进入一次线程池；同批重复物品共用一次文件读取。
         images = await self.resources.disk(self._read_images, paths) if paths else {}
@@ -432,8 +436,8 @@ class Cards:
         showcase = await self.pet_showcase(info, sleeping=account.device_sleeping)
         rule = await Store.recovery_rule(identity(event.bot_id, event.user_id), account.id)
         recovery_text = rule.label if rule else "手动恢复"
-        if account.device_sleeping and account.verified_at > 0:
-            recovery_text = f"快照 {stamp(account.verified_at)} · {recovery_text}"
+        if account.device_sleeping:
+            recovery_text = f"缓存数据 · {recovery_text}"
         return await render_in_thread(
             render_account,
             profile,

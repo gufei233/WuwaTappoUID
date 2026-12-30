@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from .schema import ApiError, DataError, UserInfo, token_expiry
+from .schema import CN_SERVER_ID, ApiError, DataError, UserInfo, token_expiry
 
 if TYPE_CHECKING:
     from .api import WuwaAPI
@@ -138,3 +138,17 @@ async def recover_device(
     if str(info.cuid) != cuid or info.is_domestic not in (None, domestic) or info.active_device_id != expected:
         raise DataError(INVALID)
     return info, deadline, activated
+
+
+async def verify_login(
+    api: "WuwaAPI", token: str, cuid: str, expected: str, device_id: str, *, allow_activate: bool, inactive: bool
+) -> tuple[UserInfo, float, bool, str]:
+    """网页登录与免验证码重登共用国服账号和设备核验。"""
+    info, deadline, activated = await recover_device(
+        api, token, cuid, 1, device_id=expected, allow_activate=allow_activate, login_inactive=inactive
+    )
+    if str(info.server_id) not in ("0", CN_SERVER_ID):
+        raise DataError("登录结果的区服不一致，未替换原会话。")
+    if allow_activate and expected in (info.active_device_id, info.device_id):
+        device_id = expected
+    return info, deadline, activated, device_id

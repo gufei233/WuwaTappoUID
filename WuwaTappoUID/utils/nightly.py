@@ -45,6 +45,8 @@ async def configure(service, event, argument: str, *, immediate: bool | None = N
             if rule is None:
                 rule = RecoverySchedule(owner_id=binding.id, account_id=binding.account_id)
             if immediate is None:
+                if argument == "关闭" and rule.immediate:
+                    return "定时恢复未开启，当前仍为即时自动激活。"
                 rule.hour = HOURS[argument]
                 if rule.hour >= 0:
                     rule.immediate = False
@@ -66,12 +68,9 @@ async def configure(service, event, argument: str, *, immediate: bool | None = N
                 return message + (
                     command_hint(" 可发送 wt宝箱 开启新任务。") if not task or task.remaining() <= 0 else ""
                 )
-            task.recovery_pending = False
             waiting = task.status == "paused" or account.renew_unsupported
-            if waiting and rule.immediate:
-                task.recovery_pending = True
-                task.last_recovery = 0
-            elif waiting:
+            task.recovery_pending = waiting and rule.immediate
+            if waiting and not rule.immediate:
                 check = next_check(rule)
                 if check is None or check >= task.expires_at:
                     message += command_hint(" 本轮到期前没有定时恢复，请发送 wt恢复。")
