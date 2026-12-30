@@ -41,6 +41,8 @@ git clone https://github.com/gufei233/WuwaTappoUID.git gsuid_core/plugins/WuwaTa
 
 ## 配置与说明
 
+不同用户绑定同一游戏账号时，各自管理登录凭据、订阅和定时恢复。游戏内的点击数和宝箱冷却仍属于同一个账号，同一时间只能开启一轮自动开箱。
+
 在 GS 控制台的 **WuwaTappoUID** 中配置登录方式、二维码、点击上限、任务时长及记录保留天数。登录默认发送文字链接，开启“发送登录二维码图片”后发送二维码；本地和外置登录均生效。外置登录需部署 [ww-login](https://github.com/gufei233/ww-login) 并填写地址。
 
 示例使用默认前缀 `wt`。调整GS插件前缀后，新生成的帮助、提示、查询按钮及本地登录页面同步使用当前可用前缀。管理员可用 `wt状态` 查看通知积压、登录补写和后台阶段信息。
@@ -48,6 +50,8 @@ git clone https://github.com/gufei233/WuwaTappoUID.git gsuid_core/plugins/WuwaTa
 [管理说明](docs/ADMIN.md) · [合成说明](docs/SYNTHESIS.md) · [帮助图](docs/help.png) · [更新记录](CHANGELOG.md)
 
 ## 致谢
+
+账号查询改自 XWUID 使用的 [core_kuro · WavesUserSdk.select_record](https://github.com/Loping151/core_kuro/blob/a00e9fb7ef9bad0ee82c36d775ffe7b90e9fbbbd/core_kuro/utils/database/waves_user_sdk.py#L30-L45)（[GPL-3.0](docs/licenses/core_kuro-GPL-3.0.txt)），按桌宠的 CUID 和区服适配。
 
 登录交互参考 [XutheringWavesUID](https://github.com/Loping151/XutheringWavesUID)，图片布局和素材参考 [XWUIDCollection](https://github.com/Loping151/XWUIDCollection)。[素材说明](WuwaTappoUID/assets/tappo/ATTRIBUTION.md)。所有《鸣潮》角色及素材版权归库洛游戏所有。
 

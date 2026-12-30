@@ -89,6 +89,8 @@ class LoginStore:
         if row is None or row.status not in ("processing", "verifying"):
             return False
         account = await session.get(Account, target)
+        if account is not None and (account.user_id, account.bot_id) != (row.user_id, row.platform):
+            return False
         if account is None:
             if expected:
                 return False
@@ -124,9 +126,11 @@ class LoginStore:
         if row.bound:
             # 本会话的绑定事务已提交，重试时仅幂等确认，不再重建绑定避免覆盖后续切换或解绑。
             return True, ""
+        account = await session.get(Account, row.account_id)
+        if account is not None and (account.user_id, account.bot_id) != (row.user_id, row.platform):
+            return False, ""
         if not row.pending_credential:
             # 兼容 0.1.62 升级前已将候选凭据存于 Account 的未绑定待验证会话（原绑定用户刷新可能已将其标为 ready）。
-            account = await session.get(Account, row.account_id)
             if (
                 account is None
                 or digest(account.token) != token_digest
@@ -158,12 +162,11 @@ class LoginStore:
         cred = PendingCredential.model_validate_json(row.pending_credential)
         if digest(cred.token) != token_digest:
             return False, ""
-        account = await session.get(Account, row.account_id)
         old_token = ""
         if account is None:
             if cred.expected_digest:
                 return False, ""
-            account = Account(id=row.account_id, cuid=cred.cuid, domestic=1)
+            account = Account(id=row.account_id, user_id=row.user_id, bot_id=row.platform, cuid=cred.cuid, domestic=1)
         else:
             current = digest(account.token) if account.token else ""
             if current not in (cred.expected_digest, token_digest):

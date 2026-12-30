@@ -554,7 +554,7 @@ class WuwaAPI:
         return response.payload()
 
     async def exchange_sdk_token(
-        self, login: SdkLogin, role: RoleInfo | None, channel_id: int | str | None
+        self, login: SdkLogin, role: RoleInfo | None, channel_id: int | str | None, *, device_key: str = ""
     ) -> LoginData:
         """仅显式网页登录使用真实 KrSDK 凭据；认证请求不自动重发。"""
         payload = {
@@ -565,7 +565,7 @@ class WuwaAPI:
             "cname": login.username,
             "accessToken": login.token,
             "source": "sdk",
-            "device_id": await self.device.for_account(login.cuid),
+            "device_id": await self.device.for_account(device_key or login.cuid),
             "device_name": DEVICE_NAME,
             "platform": PLATFORM,
             "playerId": int(role.playerId) if role is not None else 0,

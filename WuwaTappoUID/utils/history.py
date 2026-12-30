@@ -17,6 +17,7 @@ from .database import (
     ChestTask,
     LoginSession,
     Notice,
+    RecoverySchedule,
     SynthesisRecord,
 )
 from .schema import DataError
@@ -348,6 +349,7 @@ class HistoryArchive:
             .where(LoginSession.account_id == account_id)
             .execution_options(synchronize_session=False)
         )
+        await session.execute(delete(RecoverySchedule).where(RecoverySchedule.account_id == account_id))
         links = list(
             (await session.execute(select(AccountLink).where(AccountLink.account_id == account_id))).scalars().all()
         )
@@ -367,7 +369,7 @@ class HistoryArchive:
                 select(AccountLink.account_id)
                 .join(Account, col(Account.id) == col(AccountLink.account_id))
                 .where(AccountLink.owner_id == owner_id, AccountLink.account_id != account_id)
-                .order_by(col(AccountLink.account_id))
+                .order_by(col(Account.domestic), col(Account.cuid))
                 .limit(1)
             )
             if replacement is not None:

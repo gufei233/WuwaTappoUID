@@ -17,7 +17,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from .utils import nightly
 from .utils.api import WuwaAPI, background_task
-from .utils.database import Account, AccountLink, Binding, Store, ensure_database_schema
+from .utils.database import Account, AccountLink, Binding, Store, ensure_database_schema, identity
 from .utils.diagnostics import log_exception
 from .utils.failures import ALERT_JOB
 from .utils.lifecycle import RuntimeOwner
@@ -35,7 +35,7 @@ from .utils.schema import (
     WuwaError,
     token_expiry,
 )
-from .utils.service import Service, account_id, identity
+from .utils.service import Service
 from .utils.settings import retry_limit
 from .utils.status import register_status_panel
 
@@ -76,7 +76,9 @@ async def import_sessions() -> None:
             raise DataError("导入的登录态属于国服，与指定区服不一致；文件已保留。")
         verified.append(
             Account(
-                id=account_id(entry.cuid, entry.domestic),
+                id=await Account.key_for(entry.user_id, entry.platform, entry.cuid, entry.domestic),
+                user_id=entry.user_id,
+                bot_id=entry.platform,
                 cuid=entry.cuid,
                 domestic=entry.domestic,
                 token=entry.token,
@@ -95,12 +97,6 @@ async def import_sessions() -> None:
             account.subscribe_role_names = old_account.subscribe_role_names
             account.bag_snapshot = old_account.bag_snapshot
             account.info = UserInfo.model_validate_json(account.info).merge_saved(old_account.info).model_dump_json()
-            if old_account.sdk_owner_id != owner:
-                account.sdk_token = old_account.sdk_token
-                account.sdk_openid = old_account.sdk_openid
-                account.sdk_username = old_account.sdk_username
-                account.sdk_expires_at = old_account.sdk_expires_at
-                account.sdk_owner_id = old_account.sdk_owner_id
         await Store.save(
             account,
             Binding(id=owner, platform=entry.platform, user_id=entry.user_id, account_id=account.id),

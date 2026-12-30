@@ -44,11 +44,14 @@ class DeviceIdentity:
         self._seed = ""
         self._lock = asyncio.Lock()
 
-    async def for_account(self, cuid: str) -> str:
+    async def for_account(self, key: str) -> str:
         async with self._lock:
             if not self._seed:
                 self._seed = await asyncio.to_thread(_installation_id, self.root)
-        return hashlib.sha256(f"{self._seed}:{cuid}".encode()).hexdigest()[:32]
+        # 保留 PR 已登记的单用户设备。新记录的键包含用户、区服和 CUID。
+        if key.count(":") == 1:
+            key = key.split(":", 1)[1]
+        return hashlib.sha256(f"{self._seed}:{key}".encode()).hexdigest()[:32]
 
 
 async def _activate(api: "WuwaAPI", token: str, expected: str) -> tuple[str, float]:
@@ -82,7 +85,9 @@ async def _activate(api: "WuwaAPI", token: str, expected: str) -> tuple[str, flo
     return current, deadline
 
 
-async def recover_device(api: "WuwaAPI", token: str, cuid: str, domestic: int) -> tuple[UserInfo, float, bool]:
+async def recover_device(
+    api: "WuwaAPI", token: str, cuid: str, domestic: int, *, device_key: str = ""
+) -> tuple[UserInfo, float, bool]:
     """只重读资料，不重放触发休眠的开箱、合成或点击请求。"""
     activated = False
     deadline = 0.0
@@ -95,7 +100,7 @@ async def recover_device(api: "WuwaAPI", token: str, cuid: str, domestic: int) -
     if info is not None and not info.active_device_id:
         return info, deadline, activated
 
-    expected = await api.device.for_account(cuid)
+    expected = await api.device.for_account(device_key or cuid)
     if info is not None:
         if str(info.cuid) != cuid or info.is_domestic not in (None, domestic):
             raise DataError("账号或区服不一致，未切换设备。")

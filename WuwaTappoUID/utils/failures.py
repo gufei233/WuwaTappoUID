@@ -108,7 +108,7 @@ class Failures:
             retry_after = time.time() + delay
             self._network_backoffs[key] = (attempts, retry_after, account_id)
             if not quiet:
-                target = f"CUID {mask_cuid(account_id.split(':', 1)[-1])}" if account_id else "插件"
+                target = f"CUID {mask_cuid(account_id.rsplit(':', 1)[-1])}" if account_id else "插件"
                 if attempts == 1:
                     logger.warning(f"[WuwaTappoUID] {target} · {phase}网络波动，{delay // 60}分钟后自动重试：{detail}")
                 elif attempts == 3:
@@ -212,7 +212,7 @@ class Failures:
             item.retry_after = now + (self.delay(item.attempts) if delay is None else delay)
             if item.blocked and blocked_delay is not None:
                 item.retry_after = now + blocked_delay
-            target = f"CUID {mask_cuid(account_id.split(':', 1)[-1])}" if account_id else "插件"
+            target = f"CUID {mask_cuid(account_id.rsplit(':', 1)[-1])}" if account_id else "插件"
             summary = f"{target} · {phase} · 连续后台异常 {item.attempts}/{maximum}"
             if item.blocked:
                 if master_alerts_enabled():

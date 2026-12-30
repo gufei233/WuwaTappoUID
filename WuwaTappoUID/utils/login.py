@@ -19,7 +19,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from . import login_remote
 from .command_text import command_hint
-from .database import LoginSession, Store
+from .database import Account, LoginSession, Store, identity
 from .diagnostics import log_exception, measure
 from .formatting import mask_cuid
 from .login_card import render_login
@@ -36,7 +36,7 @@ from .schema import (
     WuwaError,
     token_expiry,
 )
-from .service import Service, account_id, identity
+from .service import Service
 from .settings import retry_limit, settings
 
 LOGIN_TTL = 300
@@ -392,7 +392,7 @@ class LoginManager:
                     row.status = "processing"
                     row.submission = ""
                     await Store.save(row)
-                    target = account_id(sdk.cuid, 1)
+                    target = await Account.key_for(row.user_id, row.platform, sdk.cuid, 1)
                     async with self.service.account_lock(target):
                         if row.expires_at <= time.time() or self.service.closing:
                             raise WuwaError(command_hint("登录链接已到期或插件正在重载，请重新发送 wt登录。"))
@@ -416,7 +416,9 @@ class LoginManager:
                             # 名额可能需要等待，真正交换前重新检查链接期限。
                             if row.expires_at <= time.time() or self.service.closing:
                                 raise WuwaError(command_hint("登录链接已到期或插件正在重载，请重新发送 wt登录。"))
-                            return await self.service.api.exchange_sdk_token(sdk, role, roles.channelId)
+                            return await self.service.api.exchange_sdk_token(
+                                sdk, role, roles.channelId, device_key=target
+                            )
 
                         result = await self.network(exchange)
                         checkpoint = PendingLoginCheckpoint(

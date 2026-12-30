@@ -55,14 +55,28 @@ def new_id() -> str:
     return uuid4().hex
 
 
+def identity(platform: str, user_id: str) -> str:
+    return hashlib.sha256(json.dumps([platform, user_id], ensure_ascii=False).encode()).hexdigest()
+
+
+def scoped_key(owner_id: str, domestic: int, cuid: str) -> str:
+    # 外键最长 64 字符，保留旧键的「区服:CUID」后缀供游戏账号锁使用。
+    return f"{owner_id[:29]}:{domestic}:{cuid}"
+
+
 def login_notice_id(key: str, phase: str) -> str:
     return hashlib.sha256(f"login:{key}:{phase}".encode()).hexdigest()[:32]
 
 
 class Account(SQLModel, table=True):
     __tablename__ = "wt_account"
-    __table_args__ = {"extend_existing": True}
+    __table_args__ = (
+        Index("ux_wt_account_user_game", "user_id", "bot_id", "cuid", "domestic", unique=True),
+        {"extend_existing": True},
+    )
     id: str = Field(primary_key=True, max_length=64)
+    user_id: str = Field(max_length=128)
+    bot_id: str = Field(max_length=64)
     cuid: str = Field(max_length=32)
     domestic: int
     token: str = Field(default="", sa_column=Column(Text, nullable=False), repr=False)
@@ -81,6 +95,31 @@ class Account(SQLModel, table=True):
     subscribe_roles: str = Field(default="", sa_column=Column(Text, nullable=False))
     subscribe_role_names: str = Field(default="", sa_column=Column(Text, nullable=False))
     bag_snapshot: str = Field(default="", sa_column=Column(Text, nullable=False), repr=False)
+
+    # 改自 XWUID / core_kuro@a00e9fb 的 WavesUserSdk.select_record（GPL-3.0），增加桌宠区服条件。
+    @classmethod
+    @with_read_session
+    async def select_record(
+        cls,
+        session: AsyncSession,
+        user_id: str,
+        bot_id: str,
+        cuid: str,
+        domestic: int,
+    ) -> "Account | None":
+        sql = select(cls).where(
+            col(cls.user_id) == user_id,
+            col(cls.bot_id) == bot_id,
+            col(cls.cuid) == cuid,
+            col(cls.domestic) == domestic,
+        )
+        result = await session.execute(sql)
+        return result.scalars().first()
+
+    @classmethod
+    async def key_for(cls, user_id: str, bot_id: str, cuid: str, domestic: int) -> str:
+        record = await cls.select_record(user_id, bot_id, cuid, domestic)
+        return record.id if record else scoped_key(identity(bot_id, user_id), domestic, cuid)
 
     @property
     def subscription_text(self) -> str:
@@ -278,6 +317,8 @@ ADDED_COLUMNS = {
         "external_result_pending": "BOOLEAN NOT NULL DEFAULT FALSE",
     },
     "wt_account": {
+        "user_id": "VARCHAR(128) NOT NULL DEFAULT ''",
+        "bot_id": "VARCHAR(64) NOT NULL DEFAULT ''",
         "sdk_token": "TEXT NOT NULL DEFAULT ''",
         "sdk_openid": "VARCHAR(128) NOT NULL DEFAULT ''",
         "sdk_username": "VARCHAR(128) NOT NULL DEFAULT ''",
@@ -342,6 +383,89 @@ def _add_column(connection: Connection, table: str, name: str, column_type: str)
         return
     ddl = column_type.replace("DOUBLE PRECISION", "DOUBLE") if dialect in ("mysql", "mariadb") else column_type
     connection.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
+
+
+def _migrate_account_owners(connection: Connection) -> int:
+    """按旧绑定补齐归属。单用户沿用原主键，历史共享凭据不分发给任一绑定。"""
+    tables = SQLModel.metadata.tables
+    accounts = tables["wt_account"]
+    links = tables["wt_account_link"]
+    bindings = tables["wt_binding"]
+    rows = connection.execute(
+        text(
+            "SELECT a.id, a.cuid, a.domestic, l.owner_id, b.user_id, b.platform "
+            "FROM wt_account a JOIN wt_account_link l ON a.id = l.account_id "
+            "LEFT JOIN wt_binding b ON b.id = l.owner_id WHERE a.user_id = ''"
+        )
+    )
+    owners: dict[str, list] = {}
+    for row in rows:
+        if not row.user_id or identity(row.platform, row.user_id) != row.owner_id:
+            raise DatabaseSchemaError("桌宠旧绑定缺少有效的用户和平台信息，无法确认账号归属。")
+        owners.setdefault(row.id, []).append(row)
+    for old_id, users in owners.items():
+        if len(users) == 1:
+            user = users[0]
+            connection.execute(
+                accounts.update().where(accounts.c.id == old_id).values(user_id=user.user_id, bot_id=user.platform)
+            )
+            continue
+
+        # 多人共用的旧 token 无法判定来源。仅 SDK 凭据及有明确所有者的任务可随用户迁移。
+        old = connection.execute(accounts.select().where(accounts.c.id == old_id)).mappings().one()
+        for user in users:
+            key = scoped_key(user.owner_id, user.domestic, user.cuid)
+            account = Account(
+                id=key,
+                user_id=user.user_id,
+                bot_id=user.platform,
+                cuid=user.cuid,
+                domestic=user.domestic,
+                token_state="expired",
+            )
+            if old["sdk_owner_id"] == user.owner_id:
+                for name in ("sdk_token", "sdk_openid", "sdk_username", "sdk_expires_at", "sdk_owner_id"):
+                    setattr(account, name, old[name])
+            connection.execute(accounts.insert().values(**account.model_dump()))
+            connection.execute(
+                bindings.update()
+                .where(bindings.c.id == user.owner_id, bindings.c.account_id == old_id)
+                .values(account_id=key)
+            )
+            for table in (links, tables["wt_xw_recovery"], tables["wt_login_session"], tables["wt_chest_task"]):
+                connection.execute(
+                    table.update()
+                    .where(table.c.owner_id == user.owner_id, table.c.account_id == old_id)
+                    .values(account_id=key)
+                )
+            task = tables["wt_chest_task"]
+            runs = task.select().with_only_columns(task.c.run_id).where(task.c.account_id == key, task.c.run_id != "")
+            routes = task.select().with_only_columns(task.c.subscription_id).where(task.c.account_id == key)
+            for table, run in (("wt_chest_record", "run_id"), ("wt_notice", "task_run_id")):
+                records = tables[table]
+                connection.execute(
+                    records.update()
+                    .where(
+                        records.c.account_id == old_id,
+                        or_(records.c[run].in_(runs), records.c.subscription_id.in_(routes)),
+                    )
+                    .values(account_id=key)
+                )
+        # 无法归属的历史汇总留在原键下，不向新用户复制或重复计数。
+        connection.execute(
+            accounts.update()
+            .where(accounts.c.id == old_id)
+            .values(
+                token="",
+                token_state="expired",
+                sdk_token="",
+                sdk_openid="",
+                sdk_username="",
+                sdk_owner_id="",
+                sdk_expires_at=0,
+            )
+        )
+    return len(owners)
 
 
 def _ensure_schema(connection: Connection) -> list[str]:
@@ -412,6 +536,9 @@ def _ensure_schema(connection: Connection) -> list[str]:
                 "WHERE token_state = 'login_unconfirmed'"
             )
         )
+    migrated = _migrate_account_owners(connection)
+    if migrated:
+        changes.append(f"按用户和平台迁移 {migrated} 个桌宠账号")
     # create_all 跳过已有表时也跳过新增索引，升级时单独创建。
     for table in tables:
         existing_indexes = {idx["name"] for idx in inspector.get_indexes(table.name)}
@@ -640,7 +767,7 @@ class Store:
                 select(AccountLink.account_id)
                 .join(Account, col(Account.id) == col(AccountLink.account_id))
                 .where(AccountLink.owner_id == owner_id, AccountLink.account_id != account_id)
-                .order_by(col(AccountLink.account_id))
+                .order_by(col(Account.domestic), col(Account.cuid))
                 .limit(1)
             )
             if replacement is None:
@@ -789,8 +916,13 @@ class Store:
         result = await session.execute(
             select(Account)
             .join(AccountLink, col(AccountLink.account_id) == col(Account.id))
-            .where(col(AccountLink.owner_id) == owner_id)
-            .order_by(col(Account.id))
+            .join(Binding, col(Binding.id) == col(AccountLink.owner_id))
+            .where(
+                col(AccountLink.owner_id) == owner_id,
+                col(Account.user_id) == col(Binding.user_id),
+                col(Account.bot_id) == col(Binding.platform),
+            )
+            .order_by(col(Account.domestic), col(Account.cuid))
         )
         return list(result.scalars().all())
 
@@ -947,6 +1079,24 @@ class Store:
     @with_read_session
     async def task(cls, session: AsyncSession, account_id: str) -> ChestTask | None:
         return await session.get(ChestTask, account_id)
+
+    @classmethod
+    @with_read_session
+    async def other_task_running(cls, session: AsyncSession, account: Account) -> bool:
+        # 同一游戏账号只允许一轮有效任务，防止不同绑定反复切换活跃设备。
+        result = await session.execute(
+            select(ChestTask.account_id)
+            .join(Account, col(Account.id) == col(ChestTask.account_id))
+            .where(
+                col(Account.cuid) == account.cuid,
+                col(Account.domestic) == account.domestic,
+                col(Account.id) != account.id,
+                col(ChestTask.status).in_(["active", "paused"]),
+                col(ChestTask.expires_at) > func.coalesce(col(ChestTask.paused_at), time.time()),
+            )
+            .limit(1)
+        )
+        return result.first() is not None
 
     @classmethod
     @with_read_session

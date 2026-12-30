@@ -1,7 +1,6 @@
 """账号锁、定时宝箱任务、开箱流水与通知提交。"""
 
 import asyncio
-import hashlib
 import json
 import time
 from collections import OrderedDict
@@ -26,7 +25,18 @@ from .api import WuwaAPI, background_task, with_read_cache
 from .backpack import BagFilter
 from .cards import Cards, ResultContext
 from .command_text import command_hint, command_prefix
-from .database import Account, AccountLink, Binding, ChestRecord, ChestTask, Notice, Store, SynthesisRecord, new_id
+from .database import (
+    Account,
+    AccountLink,
+    Binding,
+    ChestRecord,
+    ChestTask,
+    Notice,
+    Store,
+    SynthesisRecord,
+    identity,
+    new_id,
+)
 from .devices import recover_device
 from .diagnostics import Diagnostics, MeasuredLock, log_exception, measure
 from .failures import Failures
@@ -84,14 +94,6 @@ from .synthesis import SynthesisOptions
 
 if TYPE_CHECKING:
     from .lifecycle import RuntimeOwner
-
-
-def identity(platform: str, user_id: str) -> str:
-    return hashlib.sha256(json.dumps([platform, user_id], ensure_ascii=False).encode()).hexdigest()
-
-
-def account_id(cuid: str, domestic: int) -> str:
-    return f"{domestic}:{cuid}"
 
 
 class PendingOpen(BaseModel):
@@ -333,7 +335,9 @@ class Service:
             await Store.save(task)
 
     def account_lock(self, key: str) -> asyncio.Lock:
-        return self._accounts.setdefault(key, MeasuredLock("account-lock"))
+        # 不同用户的凭据各自保存，但实际操作的仍是同一个游戏账号。
+        game_key = ":".join(key.rsplit(":", 2)[-2:])
+        return self._accounts.setdefault(game_key, MeasuredLock("account-lock"))
 
     def user_lock(self, key: str) -> asyncio.Lock:
         return self._users.setdefault(key, MeasuredLock("user-lock"))
@@ -382,7 +386,7 @@ class Service:
     async def bound(self, event: Event, *, allow_expired: bool = False) -> tuple[Binding, Account]:
         binding = await self.user_binding(event)
         account = await Store.account(binding.account_id)
-        if account is None:
+        if account is None or (account.user_id, account.bot_id) != (event.user_id, event.bot_id):
             raise WuwaError("绑定的账号数据缺失，请重新绑定。")
         if account.token_state == "expired" and not allow_expired:
             raise AuthenticationError(self.expired_message(account, binding.id))
@@ -660,13 +664,14 @@ class Service:
                     raise WuwaError("token属于海外区服，与指定区服不同，本次未保存；请指定正确区服。")
                 if info.is_domestic is None and str(info.server_id) == CN_SERVER_ID and domestic == 0:
                     raise WuwaError("token属于国服，与指定区服不同，本次未保存；请指定正确区服。")
-                target = account_id(cuid, domestic)
+                target = await Account.key_for(event.user_id, event.bot_id, cuid, domestic)
                 async with self.account_lock(target):
                     account = await Store.account(target)
                     if account is None:
-                        account = Account(id=target, cuid=cuid, domestic=domestic)
-                    if account.sdk_owner_id == owner:
-                        account.clear_sdk()
+                        account = Account(
+                            id=target, user_id=event.user_id, bot_id=event.bot_id, cuid=cuid, domestic=domestic
+                        )
+                    account.clear_sdk()
                     # refresh 会优先使用数据库里的旧 token；新会话验证后直接保存。
                     now = time.time()
                     token_expires_at = 0.0
@@ -1372,6 +1377,8 @@ class Service:
                 else:
                     if not event.WS_BOT_ID:
                         raise WuwaError("当前会话不支持自动推送，请在群聊或私聊中使用。")
+                    if await Store.other_task_running(account):
+                        raise WuwaError("这个游戏账号已有其他用户开启的任务，请由任务所属用户操作。")
                     await self.refresh(account)
                     run_id = new_id()
                     async with self.subscription(event, "WuwaTappo宝箱", run_id) as subscription_id:
@@ -1506,7 +1513,7 @@ class Service:
         if account.token_state != "expired":
             try:
                 info, deadline, activated = await recover_device(
-                    self.api, account.token, account.cuid, account.domestic
+                    self.api, account.token, account.cuid, account.domestic, device_key=account.id
                 )
             except ApiError as error:
                 if not error.is_auth:
@@ -1548,7 +1555,7 @@ class Service:
                     ),
                     None,
                 )
-                token = await self.api.exchange_sdk_token(sdk, role, roles.channelId)
+                token = await self.api.exchange_sdk_token(sdk, role, roles.channelId, device_key=account.id)
             except ApiError as error:
                 if error.code == 10024 or error.is_auth:
                     account.clear_sdk()
@@ -1576,7 +1583,7 @@ class Service:
                 self.api.retire_token(previous_token)
             try:
                 info, deadline, activated = await recover_device(
-                    self.api, account.token, account.cuid, account.domestic
+                    self.api, account.token, account.cuid, account.domestic, device_key=account.id
                 )
             except (NetworkError, DataError):
                 return command_hint(
@@ -2244,7 +2251,7 @@ class Service:
                         self.unschedule(candidate_key)
                         if retired_token:
                             self.api.retire_token(retired_token)
-                        self.api.retire_account(candidate_key.split(":", 1)[-1])
+                        self.api.retire_account(candidate_key.rsplit(":", 1)[-1])
                         await self.failures.reset_account(candidate_key)
                         cleaned_accounts += 1
             archived_more = False
