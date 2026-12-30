@@ -13,12 +13,12 @@ from gsuid_core.utils.database.base_models import DatabaseWriteTimeout
 from gsuid_core.utils.database.write_gate import WriteGateTimeout
 from sqlalchemy.exc import SQLAlchemyError
 
-from .command_text import command_hint
+from .command_text import command_hint, command_text
 from .database import Store, SynthesisRecord, new_id
 from .diagnostics import log_exception
 from .formatting import mask_cuid
 from .schema import ApiError, AuthenticationError, MaintenanceError, OperationStopped, SynthesisResult, WuwaError
-from .synthesis import SynthesisOptions, highest_tiers, next_recipe
+from .synthesis import KIND_NAMES, RARITY_NAMES, SynthesisOptions, highest_tiers, next_recipe
 
 if TYPE_CHECKING:
     from .service import Service
@@ -81,7 +81,7 @@ async def _synthesize(
                 )
                 break
             try:
-                recipe = next_recipe(items, highest, same_level=options.same_level, kind=options.kind)
+                recipe = next_recipe(items, highest, options)
             except WuwaError as error:
                 problem = str(error)
                 break
@@ -194,10 +194,13 @@ async def _synthesize(
                 break
     service.wake_notices()
     if not results and not problem:
-        cost = 5 if options.same_level else 10
+        if options.kind and options.rarity and highest.get(options.kind) == options.rarity:
+            kind, rarity = KIND_NAMES[options.kind], RARITY_NAMES[options.rarity]
+            same = command_text("合成", f"同阶 {kind} {rarity}")
+            return [f"{kind}的最高品质是{rarity}，无法继续升阶。可发送 {same}。"]
         return [
-            f"{options.scope}没有足够的多余物品可{options.mode_name}合成："
-            f"已跳过收藏，每种保留 1 件，需同品类同稀有度 {cost} 件。"
+            f"{options.mode_name}合成材料不足（{options.scope}）。"
+            f"已跳过收藏，每种保留 1 件，需同品类同稀有度 {options.cost} 件。"
         ]
     if not results:
         return [f"合成已停止（{options.scope}）：\n{problem}"]
