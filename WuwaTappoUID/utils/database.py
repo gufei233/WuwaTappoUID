@@ -117,6 +117,15 @@ class AccountLink(SQLModel, table=True):
     account_id: str = Field(primary_key=True, max_length=64)
 
 
+class RecoverySchedule(SQLModel, table=True):
+    __tablename__ = "wt_xw_recovery"
+    __table_args__ = {"extend_existing": True}
+    owner_id: str = Field(primary_key=True, max_length=64)
+    account_id: str = Field(primary_key=True, max_length=64)
+    hour: int = -1
+    last_day: str = Field(default="", max_length=10)
+
+
 class LoginSession(SQLModel, table=True):
     __tablename__ = "wt_login_session"
     __table_args__ = {"extend_existing": True}
@@ -157,6 +166,7 @@ class ChestTask(SQLModel, table=True):
     reminded: bool = False
     successes: int = 0
     failures: int = 0
+    xw_login_notice: str = Field(default="", max_length=32)
     paused_at: float | None = Field(default=None, sa_column=_float64(nullable=True))
 
     @property
@@ -282,7 +292,10 @@ ADDED_COLUMNS = {
         "token_state": "VARCHAR(32) NOT NULL DEFAULT 'ready'",
         "bag_snapshot": "TEXT NOT NULL DEFAULT ''",
     },
-    "wt_chest_task": {"paused_at": "DOUBLE PRECISION DEFAULT NULL"},
+    "wt_chest_task": {
+        "paused_at": "DOUBLE PRECISION DEFAULT NULL",
+        "xw_login_notice": "VARCHAR(32) NOT NULL DEFAULT ''",
+    },
     # 已有记录不重新推送；新记录由模型显式写入空 notice_id。
     "wt_chest_record": {
         "notice_id": "VARCHAR(32) NOT NULL DEFAULT 'legacy'",
@@ -307,6 +320,7 @@ for _table, _columns in ADDED_COLUMNS.items():
         if _sql not in exec_list:
             exec_list.append(_sql)
 PLUGIN_TABLE_NAMES = (
+    "wt_xw_recovery",
     "wt_account",
     "wt_binding",
     "wt_account_link",
@@ -612,6 +626,9 @@ class Store:
         account = await session.get(Account, account_id)
         if account is not None and account.sdk_owner_id == owner_id:
             account.clear_sdk()
+        rule = await session.get(RecoverySchedule, (owner_id, account_id))
+        if rule is not None:
+            await session.delete(rule)
         link = await session.get(AccountLink, (owner_id, account_id))
         if link is not None:
             await session.delete(link)
@@ -933,6 +950,26 @@ class Store:
 
     @classmethod
     @with_read_session
+    async def due_recoveries(cls, session: AsyncSession, hour: int, day: str) -> list[ChestTask]:
+        result = await session.execute(
+            select(ChestTask)
+            .join(RecoverySchedule, col(RecoverySchedule.account_id) == col(ChestTask.account_id))
+            .where(
+                col(RecoverySchedule.owner_id) == col(ChestTask.owner_id),
+                RecoverySchedule.hour == hour,
+                RecoverySchedule.last_day != day,
+                col(ChestTask.status).in_(["active", "paused"]),
+            )
+        )
+        return list(result.scalars().all())
+
+    @classmethod
+    @with_read_session
+    async def recovery_rule(cls, session: AsyncSession, owner_id: str, account_id: str) -> RecoverySchedule | None:
+        return await session.get(RecoverySchedule, (owner_id, account_id))
+
+    @classmethod
+    @with_read_session
     async def active_tasks(cls, session: AsyncSession) -> list[ChestTask]:
         result = await session.execute(select(ChestTask).where(col(ChestTask.status).in_(["active", "paused"])))
         return list(result.scalars().all())
@@ -1044,7 +1081,7 @@ class Store:
             row.finished_at = now
             row.last_error = reason[:160]
             session.add(row)
-            if reset_reminded and row.account_id and row.task_run_id:
+            if reset_reminded and row.account_id and row.task_run_id and not row.id.startswith("xwla"):
                 affected.add((row.account_id, row.task_run_id))
         await session.flush()
         reset_accounts: set[str] = set()

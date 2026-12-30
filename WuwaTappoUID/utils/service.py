@@ -21,12 +21,13 @@ from gsuid_core.utils.database.write_gate import WriteGateTimeout
 from pydantic import BaseModel, JsonValue, ValidationError
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
-from . import notifications, synthesis_service
+from . import nightly, notifications, synthesis_service
 from .api import WuwaAPI, background_task, with_read_cache
 from .backpack import BagFilter
 from .cards import Cards, ResultContext
 from .command_text import command_hint, command_prefix
 from .database import Account, AccountLink, Binding, ChestRecord, ChestTask, Notice, Store, SynthesisRecord, new_id
+from .devices import recover_device
 from .diagnostics import Diagnostics, MeasuredLock, log_exception, measure
 from .failures import Failures
 from .formatting import account_text, counts, date_text, mask_cuid, remaining_text, task_text
@@ -393,7 +394,7 @@ class Service:
     def expired_message(account: Account, owner_id: str) -> str:
         if account.can_recover(owner_id):
             return (
-                f"登录态已失效，发送 {command_prefix()}恢复 可免验证码重登（将顶掉电脑端）。\n"
+                f"登录态已失效，发送 {command_prefix()}恢复 可免验证码重登（其他设备可能进入休眠）。\n"
                 f"恢复凭据有效至：{date_text(account.sdk_expires_at)}"
             )
         return command_hint(TOKEN_EXPIRED_MESSAGE)
@@ -414,24 +415,30 @@ class Service:
         was_active = False
         if task is not None and task.status in ("active", "paused"):
             was_active = task.status == "active"
-            if was_active:
+            if was_active or task.pause_reason == "device":
                 task.status = "paused"
                 task.pause_reason = "auth"
                 task.next_check = task.expires_at
             rows = [account, task]
-            if notify and not was_expired:
-                rows.append(
-                    Notice(
-                        subscription_id=task.subscription_id,
-                        account_id=account.id,
-                        text=self.expired_message(account, task.owner_id)
-                        + (
-                            "\n自动开箱已暂停，剩余时长保留。"
-                            if task.pause_reason == "auth"
-                            else "\n任务维持原暂停状态。"
-                        ),
+            if notify:
+                reminder = nightly.login_notice(task, account)
+                if reminder:
+                    rows.append(reminder)
+                elif not was_expired and not nightly.eligible(task):
+                    rows.append(
+                        Notice(
+                            subscription_id=task.subscription_id,
+                            account_id=account.id,
+                            text=self.expired_message(account, task.owner_id) + "\n任务维持原暂停状态。",
+                        )
                     )
-                )
+                elif not was_expired and account.can_recover(task.owner_id):
+                    rule = await Store.recovery_rule(task.owner_id, account.id)
+                    if not rule or rule.hour < 0:
+                        rows.append(Notice(
+                            subscription_id=task.subscription_id, account_id=account.id,
+                            text=self.expired_message(account, task.owner_id) + "\n自动开箱已暂停。",
+                        ))
             await Store.save(*rows)
             self.schedule(task)
         elif not was_expired:
@@ -608,16 +615,19 @@ class Service:
         )
 
     async def resume_after_token(self, account: Account, info: UserInfo) -> str:
-        """调用方持有账号锁；只恢复因鉴权失效暂停的有效任务。"""
+        """调用方持有账号锁；只恢复因鉴权失效或设备休眠暂停的有效任务。"""
         task = await Store.task(account.id)
         if task is None or task.status not in ("active", "paused"):
             return command_hint("发送 wt宝箱 可开启自动开箱。")
         if task.remaining() <= 0:
             await self.finish(task, "expired", "本轮已到期", notify=False)
             return command_hint("原宝箱任务已到期，发送 wt宝箱 可开启新一轮。")
+        if task.xw_login_notice and (account.can_recover(task.owner_id) or task.pause_reason in ("auth", "device")):
+            task.xw_login_notice = ""
+            await Store.save(task)
         if task.status == "active":
             return "宝箱任务继续运行。"
-        if task.pause_reason != "auth":
+        if task.pause_reason not in ("auth", "device"):
             return command_hint("宝箱任务保持暂停，可用 wt恢复 操作。")
         # 暂停瞬间若开箱流水或结果入队曾超时，恢复为 active 前先补写再入队，避免余量继续滞留。
         await self._flush_pending_opens(account.id, task)
@@ -1164,7 +1174,7 @@ class Service:
             if error.is_auth:
                 await self.expire_account(account)
                 raise AuthenticationError(command_hint(TOKEN_EXPIRED_MESSAGE)) from None
-            if task is not None and error.code == 10014:
+            if error.code == 12002 or (task is not None and error.code == 10014):
                 raise
             if error.code == 80022:
                 need_sync_retry = True
@@ -1205,7 +1215,7 @@ class Service:
                 if error.is_auth:
                     await self.expire_account(account)
                     raise AuthenticationError(command_hint(TOKEN_EXPIRED_MESSAGE)) from None
-                if task is not None and error.code == 10014:
+                if error.code == 12002 or (task is not None and error.code == 10014):
                     raise
                 problem = str(error)
             except (NetworkError, DataError) as error:
@@ -1480,144 +1490,165 @@ class Service:
                 task = await Store.task(account.id)
                 if task is not None and task.status in ("active", "paused") and task.owner_id != binding.id:
                     raise WuwaError("任务属于另一用户，请由任务所属用户恢复。")
-                pending = account.token_state == "recovering"
-                exchanged = pending
-                info = None
-                if account.token_state != "expired":
-                    try:
-                        info = await self.api.me(account.token, fresh=True)
-                    except ApiError as error:
-                        if not error.is_auth:
-                            raise
-                        if pending:
-                            await self.expire_account(account, notify=False)
-                            raise AuthenticationError(
-                                command_hint("新登录态已被拒绝，本次未重复登录；请稍后重新发送 wt恢复。")
-                            ) from None
-                        if not account.can_recover(binding.id):
-                            await self.expire_account(account, notify=False)
-                    except (NetworkError, DataError):
-                        if not pending:
-                            raise
-                        return command_hint(
-                            "新登录凭据已保存，验证尚未完成；请稍后发送 wt恢复 继续验证，不会重复交换token。"
-                        )
-                if info is None:
-                    if not account.can_recover(binding.id):
-                        if account.sdk_owner_id == binding.id:
-                            account.clear_sdk()
-                            await Store.save(account)
-                        raise AuthenticationError(self.expired_message(account, binding.id))
-                    sdk = SdkLogin(
-                        token=account.sdk_token,
-                        cuid=account.cuid,
-                        sdk_openid=account.sdk_openid,
-                        username=account.sdk_username,
-                    )
-                    try:
-                        roles = await self.api.login_roles(sdk)
-                        role = next(
-                            (
-                                item
-                                for item in roles.items
-                                if str(item.playerId).isdigit()
-                                and int(item.playerId) > 0
-                                and item.serverId == CN_SERVER_ID
-                            ),
-                            None,
-                        )
-                        token = await self.api.exchange_sdk_token(sdk, role, roles.channelId)
-                    except ApiError as error:
-                        if error.code == 10024 or error.is_auth:
-                            account.clear_sdk()
-                            await self.expire_account(account, notify=False)
-                            raise AuthenticationError(
-                                command_hint("保存的SDK凭据已被拒绝，请发送 wt登录 或 wt添加token 更新登录态。")
-                            ) from None
-                        raise
-                    previous_token = account.token
-                    account.token = token.token
-                    account.token_state = "recovering"
-                    account.token_renew_after = 0
-                    try:
-                        account.token_expires_at = token_expiry(token.expire_time)
-                    except DataError:
-                        account.token_expires_at = 0
-                        await Store.save(account)
-                        if previous_token and previous_token != token.token:
-                            self.api.retire_token(previous_token)
-                        return command_hint(
-                            "新登录凭据已取得并保存，验证尚未完成；请稍后发送 wt恢复 继续验证，不会重复交换token。"
-                        )
-                    await Store.save(account)
-                    if previous_token and previous_token != token.token:
-                        self.api.retire_token(previous_token)
-                    try:
-                        info = await self.api.me(account.token, fresh=True)
-                    except (NetworkError, DataError):
-                        return command_hint(
-                            "新登录凭据已取得并保存，验证尚未完成；请稍后发送 wt恢复 继续验证，不会重复交换token。"
-                        )
-                    except ApiError as error:
-                        if error.is_auth:
-                            await self.expire_account(account, notify=False)
-                            raise AuthenticationError(
-                                command_hint("新登录态已被拒绝，本次未重复登录；请稍后重新发送 wt恢复。")
-                            ) from None
-                        raise
-                    exchanged = True
-                if (
-                    str(info.cuid) != account.cuid
-                    or (info.is_domestic is not None and info.is_domestic != account.domestic)
-                    or (exchanged and str(info.server_id) not in ("0", CN_SERVER_ID))
-                ):
-                    self.api.retire_token(account.token)
-                    account.token_state = "expired"
-                    await Store.save(account)
-                    raise DataError("恢复结果的账号或区服不一致，本次未恢复任务。")
-                info = info.merge_saved(account.info)
-                account.info = info.model_dump_json()
-                account.verified_at = time.time()
-                account.token_state = "ready"
-                await Store.save(account)
-                if exchanged:
-                    await self.failures.success("renew:" + account.id)
-                prefix = "登录已恢复，同账号其他客户端的旧登录态已失效。" if exchanged else "登录态正常。"
-                task = await Store.task(account.id)
-                if task is None or task.status not in ("active", "paused"):
-                    answer = prefix + "当前没有待恢复的宝箱任务。"
-                elif task.remaining() <= 0:
-                    await self.finish(task, "expired", "本轮已到期", notify=False)
-                    answer = prefix + command_hint("原任务已到期，发送 wt宝箱 可开启新一轮。")
-                else:
-                    route = await Store.subscription(task.subscription_id)
-                    route_broken = task.pause_reason == "route" or route is None or not route.WS_BOT_ID
-                    blocked = self.failures.blocked("check:" + account.id) or self.failures.blocked(
-                        "save:" + account.id
-                    )
-                    if task.status == "active" and not blocked and not route_broken:
-                        answer = prefix + "宝箱任务正在运行。"
-                    else:
-                        if route_broken:
-                            old_sub_id = task.subscription_id
-                            async with self.subscription(event, "WuwaTappo宝箱", new_id()) as subscription_id:
-                                task.subscription_id = subscription_id
-                                await Store.save(task)
-                            await Store.rebind_pending_records(account.id, old_sub_id, task.subscription_id)
-                        if task.status == "paused":
-                            await self._flush_pending_opens(account.id, task)
-                            await self.queue_results(account.id, force=True, reason="任务中断，汇总已开结果")
-                        if task.paused_at is not None:
-                            task.expires_at += max(0.0, time.time() - task.paused_at)
-                        task.paused_at = None
-                        task.status = "active"
-                        task.pause_reason = ""
-                        task.next_check = self.next_wakeup(task, info)
-                        await Store.save(task)
-                        await self.failures.reset_account(account.id)
-                        self.schedule(task)
-                        answer = prefix + "宝箱任务已恢复，继续原轮次。\n" + task_text(task)
+                answer = await self._recover_locked(event, binding, account, task)
         self.wake_notices()
+        return answer
+
+    async def _recover_locked(
+        self, event: Event, binding: Binding, account: Account, task: ChestTask | None, *, nightly: bool = False
+    ) -> str:
+        """调用方持有用户锁和账号锁。定时检查只恢复因鉴权或设备休眠暂停的原任务。"""
+        pending = account.token_state == "recovering"
+        exchanged = pending
+        info = None
+        activated = False
+        deadline = 0.0
+        if account.token_state != "expired":
+            try:
+                info, deadline, activated = await recover_device(
+                    self.api, account.token, account.cuid, account.domestic
+                )
+            except ApiError as error:
+                if not error.is_auth:
+                    raise
+                if pending:
+                    await self.expire_account(account, notify=False)
+                    raise AuthenticationError(
+                        command_hint("新登录态已被拒绝，本次未重复登录；请稍后重新发送 wt恢复。")
+                    ) from None
+                if not account.can_recover(binding.id):
+                    await self.expire_account(account, notify=False)
+            except (NetworkError, DataError):
+                if not pending:
+                    raise
+                return command_hint(
+                    "新登录凭据已保存，验证尚未完成；请稍后发送 wt恢复 继续验证，不会重复交换token。"
+                )
+        if info is None:
+            if not account.can_recover(binding.id):
+                if account.sdk_owner_id == binding.id:
+                    account.clear_sdk()
+                    await Store.save(account)
+                raise AuthenticationError(self.expired_message(account, binding.id))
+            sdk = SdkLogin(
+                token=account.sdk_token,
+                cuid=account.cuid,
+                sdk_openid=account.sdk_openid,
+                username=account.sdk_username,
+            )
+            try:
+                roles = await self.api.login_roles(sdk)
+                role = next(
+                    (
+                        item
+                        for item in roles.items
+                        if str(item.playerId).isdigit()
+                        and int(item.playerId) > 0
+                        and item.serverId == CN_SERVER_ID
+                    ),
+                    None,
+                )
+                token = await self.api.exchange_sdk_token(sdk, role, roles.channelId)
+            except ApiError as error:
+                if error.code == 10024 or error.is_auth:
+                    account.clear_sdk()
+                    await self.expire_account(account, notify=False)
+                    raise AuthenticationError(
+                        command_hint("保存的SDK凭据已被拒绝，请发送 wt登录 或 wt添加token 更新登录态。")
+                    ) from None
+                raise
+            previous_token = account.token
+            account.token = token.token
+            account.token_state = "recovering"
+            account.token_renew_after = 0
+            try:
+                account.token_expires_at = token_expiry(token.expire_time)
+            except DataError:
+                account.token_expires_at = 0
+                await Store.save(account)
+                if previous_token and previous_token != token.token:
+                    self.api.retire_token(previous_token)
+                return command_hint(
+                    "新登录凭据已取得并保存，验证尚未完成；请稍后发送 wt恢复 继续验证，不会重复交换token。"
+                )
+            await Store.save(account)
+            if previous_token and previous_token != token.token:
+                self.api.retire_token(previous_token)
+            try:
+                info, deadline, activated = await recover_device(
+                    self.api, account.token, account.cuid, account.domestic
+                )
+            except (NetworkError, DataError):
+                return command_hint(
+                    "新登录凭据已取得并保存，验证尚未完成；请稍后发送 wt恢复 继续验证，不会重复交换token。"
+                )
+            except ApiError as error:
+                if error.is_auth:
+                    await self.expire_account(account, notify=False)
+                    raise AuthenticationError(
+                        command_hint("新登录态已被拒绝，本次未重复登录；请稍后重新发送 wt恢复。")
+                    ) from None
+                raise
+            exchanged = True
+        if (
+            str(info.cuid) != account.cuid
+            or (info.is_domestic is not None and info.is_domestic != account.domestic)
+            or (exchanged and str(info.server_id) not in ("0", CN_SERVER_ID))
+        ):
+            self.api.retire_token(account.token)
+            account.token_state = "expired"
+            await Store.save(account)
+            raise DataError("恢复结果的账号或区服不一致，本次未恢复任务。")
+        if deadline:
+            account.token_expires_at = deadline
+            account.token_renew_after = 0
+        info = info.merge_saved(account.info)
+        account.info = info.model_dump_json()
+        account.verified_at = time.time()
+        account.token_state = "ready"
+        await Store.save(account)
+        if exchanged:
+            await self.failures.success("renew:" + account.id)
+        if nightly:
+            return await self.resume_after_token(account, info)
+        prefix = "登录已恢复。" if exchanged else "登录态正常。"
+        if activated:
+            prefix = "当前设备已激活，其他设备可能进入休眠。"
+        task = await Store.task(account.id)
+        if task is None or task.status not in ("active", "paused"):
+            answer = prefix + "当前没有待恢复的宝箱任务。"
+        elif task.remaining() <= 0:
+            await self.finish(task, "expired", "本轮已到期", notify=False)
+            answer = prefix + command_hint("原任务已到期，发送 wt宝箱 可开启新一轮。")
+        else:
+            route = await Store.subscription(task.subscription_id)
+            route_broken = task.pause_reason == "route" or route is None or not route.WS_BOT_ID
+            blocked = self.failures.blocked("check:" + account.id) or self.failures.blocked(
+                "save:" + account.id
+            )
+            if task.status == "active" and not blocked and not route_broken:
+                answer = prefix + "宝箱任务正在运行。"
+            else:
+                if route_broken:
+                    old_sub_id = task.subscription_id
+                    async with self.subscription(event, "WuwaTappo宝箱", new_id()) as subscription_id:
+                        task.subscription_id = subscription_id
+                        await Store.save(task)
+                    await Store.rebind_pending_records(account.id, old_sub_id, task.subscription_id)
+                if task.status == "paused":
+                    await self._flush_pending_opens(account.id, task)
+                    await self.queue_results(account.id, force=True, reason="任务中断，汇总已开结果")
+                if task.paused_at is not None:
+                    task.expires_at += max(0.0, time.time() - task.paused_at)
+                task.paused_at = None
+                task.xw_login_notice = ""
+                task.status = "active"
+                task.pause_reason = ""
+                task.next_check = self.next_wakeup(task, info)
+                await Store.save(task)
+                await self.failures.reset_account(account.id)
+                self.schedule(task)
+                answer = prefix + "宝箱任务已恢复，继续原轮次。\n" + task_text(task)
         return answer
 
     @staticmethod
@@ -1811,7 +1842,7 @@ class Service:
                 if error.is_auth:
                     await self.expire_account(account)
                     raise AuthenticationError(command_hint(TOKEN_EXPIRED_MESSAGE)) from None
-                if supplement and error.code not in (70003, 70004, 70006, 10014):
+                if supplement and error.code not in (70003, 70004, 70006, 10014, 12002):
                     await self.account_notice(account, f"{SIDE_NAMES[side]}宝箱重试未成功：{error}（{supplement}）。")
                 raise
             info.total_click_consume += result.click_consume
@@ -1977,6 +2008,8 @@ class Service:
                                     if retry_error.code == 70006:
                                         info = await self.refresh(account, fresh=True)
                                         continue
+                                    if retry_error.code == 12002:
+                                        raise
                                     if retry_error.code in (70004, 10014):
                                         retry = True
                                         break
@@ -2028,13 +2061,28 @@ class Service:
                 retry = True
             except AuthenticationError:
                 interrupted = True
+                task = await Store.task(key) or task
                 task.status = "paused"
                 task.pause_reason = "auth"
                 task.next_check = task.expires_at
                 await Store.save(task)
                 saved_state = self._task_state(task)
             except ApiError as error:
-                if error.code == 10014:
+                if error.code == 12002:
+                    # 不走鉴权过期或连续失败路径，保留原凭据和任务截止时间。
+                    interrupted = True
+                    task.status = "paused"
+                    task.pause_reason = "device"
+                    task.next_check = task.expires_at
+                    rule = await Store.recovery_rule(task.owner_id, key)
+                    if rule and rule.hour >= 0:
+                        await Store.save(task)
+                    else:
+                        await Store.save(task, Notice(
+                            subscription_id=task.subscription_id, account_id=key, text="自动开箱已暂停。" + str(error)
+                        ))
+                    saved_state = self._task_state(task)
+                elif error.code == 10014:
                     retry = True
                 else:
                     interrupted = True
@@ -2042,6 +2090,7 @@ class Service:
                         account = await Store.account(key)
                         if account is not None:
                             await self.expire_account(account)
+                        task = await Store.task(key) or task
                         task.status = "paused"
                         task.pause_reason = "auth"
                         task.next_check = task.expires_at

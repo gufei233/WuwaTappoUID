@@ -226,6 +226,10 @@ async def _flush_notices(service: "Service") -> None:
 
 
 def _renew_reminder_valid(notice: Notice, task: ChestTask | None, now: float) -> bool:
+    if notice.id.startswith("xwla"):
+        from .nightly import eligible
+        return bool(task and eligible(task) and task.run_id == notice.task_run_id
+                    and task.subscription_id == notice.subscription_id and task.xw_login_notice == notice.id)
     if not notice.task_run_id:
         return True
     if task is None or task.status != "active" or task.run_id != notice.task_run_id:

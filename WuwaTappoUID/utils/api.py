@@ -10,12 +10,14 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import wraps
 from itertools import count
+from pathlib import Path
 from typing import ParamSpec, TypeVar
 
 import aiohttp
 from gsuid_core.logger import logger
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
+from .devices import DEVICE_NAME, PLATFORM, DeviceIdentity
 from .diagnostics import measure
 from .schema import (
     BASE,
@@ -56,7 +58,7 @@ RESOURCE_TIMEOUT = aiohttp.ClientTimeout(total=20, connect=6, sock_read=10)
 API_RESPONSE_LIMIT = 8_000_000
 UPSTREAM_TRIP_THRESHOLD = 3
 UPSTREAM_COOLDOWN_STEPS = (60, 180, 300)
-EXPECTED_API_CODES = frozenset({10014, 70004, 70005, 70006, 80013, 80022})
+EXPECTED_API_CODES = frozenset({10014, 12001, 12002, 12003, 12004, 70004, 70005, 70006, 80013, 80022})
 CLICK_INTERVAL = 30
 CLICK_RATE_RETRIES = 3
 _READ_VERSIONS = count(1)
@@ -172,7 +174,8 @@ def parse(model: type[T], data: object) -> T:
 
 
 class WuwaAPI:
-    def __init__(self) -> None:
+    def __init__(self, root: Path) -> None:
+        self.device = DeviceIdentity(root)
         self.session: aiohttp.ClientSession | None = None
         self._atlas: list[Item] | None = None
         self._atlas_until = 0.0
@@ -562,6 +565,9 @@ class WuwaAPI:
             "cname": login.username,
             "accessToken": login.token,
             "source": "sdk",
+            "device_id": await self.device.for_account(login.cuid),
+            "device_name": DEVICE_NAME,
+            "platform": PLATFORM,
             "playerId": int(role.playerId) if role is not None else 0,
             "serverId": role.serverId if role is not None else "0",
             "is_domestic": 1,
@@ -702,7 +708,7 @@ class WuwaAPI:
                 try:
                     async with self.account_request(token, clicks=True, expires_at=expires_at):
                         code = await self._set_clicks_once(token, total, expires_at)
-                    if code == 80013:
+                    if code in (80013, 12002):
                         raise ApiError(code, path="/socket.io:cr")
                     return code
                 except ApiError as error:

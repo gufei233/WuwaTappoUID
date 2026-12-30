@@ -18,5 +18,6 @@ __pycache__/
 build/
 dist/
 backups/
+device-id.txt
 session-import.json
 failure_state.json

@@ -15,6 +15,7 @@ from gsuid_core.utils.database.write_gate import WriteGateTimeout
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
+from .utils import nightly
 from .utils.api import WuwaAPI, background_task
 from .utils.database import Account, AccountLink, Binding, Store, ensure_database_schema
 from .utils.diagnostics import log_exception
@@ -39,7 +40,7 @@ from .utils.settings import retry_limit
 from .utils.status import register_status_panel
 
 ROOT = get_res_path("WuwaTappoUID")
-api = WuwaAPI()
+api = WuwaAPI(ROOT)
 resources = Resources(api, ROOT)
 service = Service(api, resources)
 login = LoginManager(service)
@@ -256,6 +257,7 @@ async def start_jobs() -> None:
     if not service.database_ready:
         logger.error("[WuwaTappoUID] 初始化未完成，不恢复宝箱任务；请检查首次启动异常。", exc_info=False)
         return
+    nightly.register(scheduler, owner, service)
     jobs = (
         (MAINTAIN_JOB, maintain, 60, "WuwaTappo 任务巡检"),
         (NOTICE_JOB, service.flush_notices, 60, "WuwaTappo 结果通知"),

@@ -15,6 +15,7 @@ from gsuid_core.utils.database.write_gate import WriteGateTimeout
 from sqlalchemy.exc import SQLAlchemyError
 
 from ..runtime import login, resources, schedule_resource_retry, service
+from ..utils import nightly
 from ..utils.api import with_read_cache
 from ..utils.backpack import BagFilter
 from ..utils.buttons import query_buttons
@@ -42,7 +43,7 @@ SERVICE_COMMANDS = (
     ("WuwaTappo合成", 6, ("合成",)),
     ("WuwaTappo兑换", 6, ("兑换",)),
     ("WuwaTappo次数", 6, ("次数", "增加次数")),
-    ("WuwaTappo宝箱任务", 6, ("宝箱", "暂停", "恢复", "停止")),
+    ("WuwaTappo宝箱任务", 6, ("宝箱", "暂停", "恢复", "定时恢复", "停止")),
     ("WuwaTappo开箱统计", 6, ("开箱统计",)),
     ("WuwaTappo通知订阅", 6, ("订阅", "取消订阅")),
     ("WuwaTappo资源更新", 6, ("更新资源",)),
@@ -183,6 +184,8 @@ async def _execute_command(bot: Bot, event: Event, request_scope: AsyncExitStack
                 replies = await service.start_or_renew(event)
             elif command == "暂停":
                 replies = [await service.pause(event)]
+            elif command == "定时恢复":
+                replies = [await nightly.configure(service, event, argument)]
             elif command == "恢复":
                 replies = [await service.recover(event)]
             elif command == "停止":

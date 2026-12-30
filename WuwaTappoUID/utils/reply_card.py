@@ -41,6 +41,7 @@ CHINA = timezone(timedelta(hours=8))
 PAUSE_LABELS = {
     "manual": "手动暂停",
     "auth": "登录态失效",
+    "device": "设备休眠",
     "clicks": "点击不足",
     "failure": "连续失败",
     "route": "通知路由失效",
