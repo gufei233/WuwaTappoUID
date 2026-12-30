@@ -246,8 +246,14 @@ def background(canvas: Image.Image, width: int = WIDTH) -> None:
     composite(canvas, background_layer(), (s(width - 760), 0))
 
 
-def avatar(canvas: Image.Image, raw: bytes | None, width: int = WIDTH) -> None:
-    x, y, size, border = width - PAD_X - 72, 45, 72, 4
+def _draw_avatar_at(
+    canvas: Image.Image,
+    raw: bytes | None,
+    x: float,
+    y: float,
+    size: float = 72,
+    border: float = 4,
+) -> None:
     circle = Image.new("L", (s(size), s(size)), 0)
     ImageDraw.Draw(circle).ellipse((0, 0, s(size) - 1, s(size) - 1), fill=255)
     shadow(canvas, circle, (s(x), s(y + 3)), (142, 94, 67, 56), 10)
@@ -280,15 +286,115 @@ def avatar(canvas: Image.Image, raw: bytes | None, width: int = WIDTH) -> None:
     mask.close()
 
 
-def header(canvas: Image.Image, draw: ImageDraw.ImageDraw, info: Header, width: int = WIDTH) -> None:
-    logo_w = 196
+def avatar(canvas: Image.Image, raw: bytes | None, width: int = WIDTH) -> None:
+    _draw_avatar_at(canvas, raw, width - PAD_X - 72, 45, 72, 4)
+
+
+def _draw_heading_pill(
+    canvas: Image.Image,
+    draw: ImageDraw.ImageDraw,
+    center_x: float,
+    top: float,
+    title: str,
+    *,
+    size: int = 22,
+    pill_h: float = 41,
+    pad_x: float = 30,
+    line_left: float | None = None,
+    line_right: float | None = None,
+) -> tuple[float, float]:
+    parts = runs(title, size)
+    text_w = width_of(parts, s(2)) / SCALE
+    pill_w = text_w + pad_x * 2
+    left = center_x - pill_w / 2.0
+    right = left + pill_w
+    line_y = top + (pill_h - 2) / 2.0
+    if line_left is not None and line_right is not None:
+        for start, end, fade_left in ((line_left, left - 14, True), (right + 14, line_right, False)):
+            span = s(end) - s(start)
+            if span <= 0:
+                continue
+            ramp = [i / max(1, span - 1) for i in range(span)]
+            alpha = bytes(round(255 * (t if fade_left else 1 - t)) for t in ramp)
+            line = Image.new("RGBA", (span, s(2)), (236, 210, 174, 0))
+            line.putalpha(Image.frombytes("L", (span, 1), alpha).resize((span, s(2))))
+            composite(canvas, line, (s(start), s(line_y)))
+            line.close()
+    radius = s(pill_h) // 2
+    draw.rounded_rectangle((s(left), s(top), s(right) - 1, s(top + pill_h) - 1), radius, fill=(234, 169, 102))
+    draw.rounded_rectangle((s(left), s(top), s(right) - 1, s(top + pill_h - 3) - 1), radius, fill=(248, 200, 134))
+    line_h = size * 1.28
+    text_top_offset = (pill_h - line_h) / 2.0
+    glow = Image.new("L", (s(pill_w), s(pill_h)), 0)
+    draw_text(ImageDraw.Draw(glow), pad_x, text_top_offset + 1, line_h, title, size, 255, spacing=2)
+    shadow(canvas, glow, (s(left), s(top)), (180, 100, 50, 115), 2)
+    glow.close()
+    draw_text(draw, left + pad_x, top + text_top_offset - 0.5, line_h, title, size, (255, 250, 240), spacing=2)
+    return left, right
+
+
+def header(
+    canvas: Image.Image,
+    draw: ImageDraw.ImageDraw,
+    info: Header,
+    width: int = WIDTH,
+    title: str = "",
+    *,
+    compact: bool = False,
+) -> None:
+    if not title:
+        logo_w = 196
+        logo_layer = scaled_asset("logo.webp", logo_w)
+        shadow(canvas, logo_layer.getchannel("A"), (s(PAD_X), s(PAD_TOP + 2)), (222, 150, 80, 115), 0)
+        composite(canvas, logo_layer, (s(PAD_X), s(PAD_TOP)))
+        avatar(canvas, info.avatar, width)
+        player_right = width - PAD_X - 72 - 14
+        draw_text(draw, player_right, 54, 28.8, info.nickname[:12], 24, BROWN, align="right", rounded=False, weight=700)
+        parts: list[tuple[str, Color]] = []
+        if info.uid:
+            parts.append((f"UID {info.uid}", SOFT))
+        if info.collected is not None:
+            if parts:
+                parts.append((" · ", SOFT))
+            parts += [("已收集 ", SOFT), (f"{info.collected[0]}/{info.collected[1]}", ACCENT)]
+        if info.available is not None:
+            if parts:
+                parts.append((" · ", SOFT))
+            parts += [("可用次数 ", SOFT), (f"{info.available:,}", ACCENT)]
+        total = sum(width_of(runs(chunk, 15)) for chunk, _ in parts) / SCALE
+        x = player_right - total
+        for chunk, color in parts:
+            x = draw_text(draw, x, 89, 19, chunk, 15, color)
+        return
+
+    pad_x = 28 if compact else PAD_X
+    logo_w = 132 if compact else 164
+    logo_y = 16 if compact else 24
     logo_layer = scaled_asset("logo.webp", logo_w)
-    shadow(canvas, logo_layer.getchannel("A"), (s(PAD_X), s(PAD_TOP + 2)), (222, 150, 80, 115), 0)
-    composite(canvas, logo_layer, (s(PAD_X), s(PAD_TOP)))
-    avatar(canvas, info.avatar, width)
-    player_right = width - PAD_X - 72 - 14
-    draw_text(draw, player_right, 54, 28.8, info.nickname[:12], 24, BROWN, align="right", rounded=False, weight=700)
-    parts: list[tuple[str, Color]] = []
+    shadow(canvas, logo_layer.getchannel("A"), (s(pad_x), s(logo_y + 2)), (222, 150, 80, 115), 0)
+    composite(canvas, logo_layer, (s(pad_x), s(logo_y)))
+    logo_right = pad_x + logo_w
+
+    av_sz = 54 if compact else 68
+    av_bdr = 3 if compact else 4
+    av_x = width - pad_x - av_sz
+    av_y = 22 if compact else 32
+    _draw_avatar_at(canvas, info.avatar, av_x, av_y, av_sz, av_bdr)
+
+    player_right = av_x - 14
+    center_y = av_y + av_sz / 2.0
+    h_size = 19 if compact else 20
+    pill_h = 36.0 if compact else 38.0
+    pill_pad = 24.0 if compact else 25.0
+    pill_w = width_of(runs(title, h_size), s(2)) / SCALE + pill_pad * 2
+    pill_left = (width - pill_w) / 2.0
+    pill_right = pill_left + pill_w
+
+    name = info.nickname[:12]
+    has_extra = info.collected is not None or info.available is not None
+    name_sz = 20 if compact else 23
+    sub_sz = 13 if (compact or has_extra) else 14
+    parts = []
     if info.uid:
         parts.append((f"UID {info.uid}", SOFT))
     if info.collected is not None:
@@ -298,43 +404,64 @@ def header(canvas: Image.Image, draw: ImageDraw.ImageDraw, info: Header, width: 
     if info.available is not None:
         if parts:
             parts.append((" · ", SOFT))
-        parts += [("可用次数 ", SOFT), (str(info.available), ACCENT)]
-    total = sum(width_of(runs(text, 15)) for text, _ in parts) / SCALE
-    x = player_right - total
-    for text, color in parts:
-        x = draw_text(draw, x, 89, 19, text, 15, color)
+        parts += [("可用次数 ", SOFT), (f"{info.available:,}", ACCENT)]
+
+    max_right_w = max(120.0, player_right - pill_right - 20)
+    while parts and sub_sz > 10 and (sum(width_of(runs(chunk, sub_sz)) for chunk, _ in parts) / SCALE) > max_right_w:
+        sub_sz -= 1
+    while name_sz > 14 and (width_of(runs(name, name_sz, rounded=False, weight=700)) / SCALE) > max_right_w:
+        name_sz -= 1
+
+    name_w = width_of(runs(name, name_sz, rounded=False, weight=700)) / SCALE
+    sub_w = sum(width_of(runs(chunk, sub_sz)) for chunk, _ in parts) / SCALE if parts else 0.0
+    right_block_left = player_right - max(name_w, sub_w)
+
+    if parts:
+        name_line = name_sz * 1.2
+        sub_line = sub_sz * 1.3
+        name_top = center_y - (name_line + sub_line + 4) / 2.0
+        draw_text(
+            draw, player_right, name_top, name_line, name, name_sz, BROWN, align="right", rounded=False, weight=700
+        )
+        x = player_right - sub_w
+        sub_top = name_top + name_line + 4
+        for chunk, color in parts:
+            x = draw_text(draw, x, sub_top, sub_line, chunk, sub_sz, color)
+    else:
+        draw_text(
+            draw,
+            player_right,
+            center_y - name_sz * 0.65,
+            name_sz * 1.3,
+            name,
+            name_sz,
+            BROWN,
+            align="right",
+            rounded=False,
+            weight=700,
+        )
+
+    left_gap = pill_left - 14 - (logo_right + 16)
+    right_gap = (right_block_left - 16) - (pill_right + 14)
+    line_len = min(left_gap, right_gap, 140.0)
+    line_left = pill_left - 14 - line_len if line_len >= 14 else None
+    line_right = pill_right + 14 + line_len if line_len >= 14 else None
+    _draw_heading_pill(
+        canvas,
+        draw,
+        width / 2.0,
+        center_y - pill_h / 2.0,
+        title,
+        size=h_size,
+        pill_h=pill_h,
+        pad_x=pill_pad,
+        line_left=line_left,
+        line_right=line_right,
+    )
 
 
 def heading(canvas: Image.Image, draw: ImageDraw.ImageDraw, top: float, title: str, width: int = WIDTH) -> None:
-    parts = runs(title, 22)
-    text_w = width_of(parts, s(2)) / SCALE
-    pill_w, pill_h = text_w + 60, 41
-    left = (width - pill_w) / 2
-    line_y = top + (pill_h - 2) / 2
-    for start, end, fade_left in ((PAD_X, left - 14, True), (left + pill_w + 14, width - PAD_X, False)):
-        span = s(end) - s(start)
-        if span <= 0:
-            continue
-        # 两侧细线朝标题方向由透明渐变到 #ecd2ae。
-        ramp = [i / max(1, span - 1) for i in range(span)]
-        alpha = bytes(round(255 * (t if fade_left else 1 - t)) for t in ramp)
-        line = Image.new("RGBA", (span, s(2)), (236, 210, 174, 0))
-        line.putalpha(Image.frombytes("L", (span, 1), alpha).resize((span, s(2))))
-        composite(canvas, line, (s(start), s(line_y)))
-        line.close()
-    radius = s(pill_h) // 2
-    draw.rounded_rectangle((s(left), s(top), s(left + pill_w) - 1, s(top + pill_h) - 1), radius, fill=(234, 169, 102))
-    draw.rounded_rectangle(
-        (s(left), s(top), s(left + pill_w) - 1, s(top + pill_h - 3) - 1), radius, fill=(248, 200, 134)
-    )
-    # 大图的标题阴影只绘制标题区域，保留原来的像素对齐位置。
-    glow = Image.new("L", (s(pill_w), s(pill_h)), 0)
-    text_x = (s(left + 30) - s(left)) / SCALE
-    text_y = (s(top + 7) - s(top)) / SCALE
-    draw_text(ImageDraw.Draw(glow), text_x, text_y, 29, title, 22, 255, spacing=2)
-    shadow(canvas, glow, (s(left), s(top)), (180, 100, 50, 115), 2)
-    glow.close()
-    draw_text(draw, left + 30, top + 6, 29, title, 22, (255, 250, 240), spacing=2)
+    _draw_heading_pill(canvas, draw, width / 2.0, top, title, line_left=PAD_X, line_right=width - PAD_X)
 
 
 def progress_box(

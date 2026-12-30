@@ -24,7 +24,6 @@ from .render_common import (
     ellipsize,
     footer,
     header,
-    heading,
     misans,
     paste_asset,
     prepared_sprite,
@@ -116,11 +115,10 @@ def render_chest_card(
     """画一张开箱图，返回 JPEG。"""
     columns = max(1, min(len(cards), COLUMNS))
     rows = max(1, math.ceil(len(cards) / COLUMNS))
-    heading_top = PAD_TOP + 106 + 26
-    section_top = heading_top + 41 + 18
+    section_top = PAD_TOP + 104
     if note:
-        note_top = section_top - 8
-        section_top = note_top + 20 + 16
+        note_top = section_top
+        section_top = note_top + 22 + 16
     grid_top = section_top + 6
     grid_bottom = grid_top + rows * CARD_H + (rows - 1) * GAP_Y
     progress_top = grid_bottom + 22
@@ -130,8 +128,7 @@ def render_chest_card(
     canvas = Image.new("RGBA", (s(WIDTH), s(bottom)), BG + (255,))
     background(canvas)
     draw = ImageDraw.Draw(canvas)
-    header(canvas, draw, info)
-    heading(canvas, draw, heading_top, title)
+    header(canvas, draw, info, title=title)
     if note:
         draw_text(draw, WIDTH / 2, note_top, 20, note, 15, SOFT, align="center")
     grid_w = columns * CARD + (columns - 1) * GAP_X

@@ -21,6 +21,7 @@ from .schema import (
     AssetEntry,
     AssetManifest,
     DataError,
+    DesktopAsset,
     DesktopCharacter,
     Dictionary,
     Item,
@@ -339,7 +340,12 @@ class Resources:
         except OSError:
             problems.append("资源索引写入失败，下次更新将重新核对。")
         if not problems and self.manifest is not None:
-            urls = (*self.manifest.images().values(), *self.manifest.head_images().values())
+            urls = (
+                *self.manifest.images().values(),
+                *self.manifest.body_images().values(),
+                *self.manifest.head_images().values(),
+                *self.manifest.sleep_head_images().values(),
+            )
             keep = {self._raw_path(self._image_url(relative)).name for relative in urls}
             async with self.raw_cache_lock:
                 await self.disk(self.prune_files, self.raw_dir, keep=keep)
@@ -381,7 +387,12 @@ class Resources:
 
     async def _sync_images(self, force: bool) -> tuple[int, int, int, int, int, int, int]:
         assert self.manifest is not None
-        images = (*self.manifest.images().values(), *self.manifest.head_images().values())
+        images = (
+            *self.manifest.images().values(),
+            *self.manifest.body_images().values(),
+            *self.manifest.head_images().values(),
+            *self.manifest.sleep_head_images().values(),
+        )
         urls = sorted({self._image_url(relative) for relative in images})
         url_set = set(urls)
         if force:
@@ -523,9 +534,9 @@ class Resources:
             raise DataError(command_hint("当前桌宠角色未出现在资源清单中，请发送 wt更新资源 后重试。"))
         return entry
 
-    async def character_head(self, character: DesktopCharacter) -> bytes:
+    async def character_head(self, character: DesktopCharacter, *, sleeping: bool = False) -> bytes:
         async with self.raw_cache_lock:
-            return await self._character_head(character)
+            return await self._character_head(character, sleeping=sleeping)
 
     @staticmethod
     def _read_optional(path: Path) -> bytes | None:
@@ -534,22 +545,107 @@ class Resources:
         except FileNotFoundError:
             return None
 
-    async def _character_head(self, character: DesktopCharacter) -> bytes:
-        """只读本地头像；缺少 head1 时复用按 ID 或素材文件名匹配的本地主图。"""
+    async def _read_verified_relative(self, relative: str) -> bytes | None:
+        path = self._raw_path(self._image_url(relative))
+        raw = await self.disk(self._read_optional, path)
+        if raw is None:
+            return None
+        try:
+            await self.disk(self._verify_image, raw)
+        except DataError:
+            await self.disk(path.unlink, True)
+            logger.warning("[WuwaTappoUID] 本地桌宠素材缓存损坏，资源更新时重新下载。")
+            return None
+        return raw
+
+    async def _character_head(self, character: DesktopCharacter, *, sleeping: bool = False) -> bytes:
+        """只读本地头像；休眠优先使用闭眼 head2，缺失时依次回退 head1 与主图。"""
         entry = self._character_entry(character)
-        images = ([entry.head1.url] if entry.head1 is not None else []) + [entry.url]
+        images: list[str] = []
+        if sleeping and entry.head2 is not None:
+            images.append(entry.head2.url)
+        if entry.head1 is not None:
+            images.append(entry.head1.url)
+        images.append(entry.url)
         for relative in images:
-            path = self._raw_path(self._image_url(relative))
-            raw = await self.disk(self._read_optional, path)
+            raw = await self._read_verified_relative(relative)
             if raw is not None:
-                try:
-                    await self.disk(self._verify_image, raw)
-                except DataError:
-                    await self.disk(path.unlink, True)
-                    logger.warning("[WuwaTappoUID] 本地头像缓存损坏，资源更新时重新下载。")
-                else:
-                    return raw
+                return raw
         raise DataError(command_hint("本地角色图片尚未缓存，请发送 wt更新资源 补齐。"))
+
+    def _resolve_asset_entry(self, asset: DesktopAsset, kind: str) -> tuple[str, AssetEntry] | None:
+        manifest = self.manifest
+        if manifest is None:
+            return None
+        groups = {
+            "character_skin": (manifest.character_skin, manifest.character_skin_atlas),
+            "accessory": (manifest.accessory, manifest.accessory_atlas),
+            "emote": (manifest.emote, manifest.emote_atlas),
+        }
+        primary, atlas = groups[kind]
+        key = str(asset.id)
+        if key not in primary and key in atlas and atlas[key].height_light_id is not None:
+            key = str(atlas[key].height_light_id)
+        entry = primary.get(key)
+        if entry is not None:
+            return key, entry
+        if self.catalog is not None and asset.name:
+            target = asset.name.removesuffix(".png")
+            catalog_kind = "character" if kind == "character_skin" else kind
+            matched = next(
+                (
+                    item
+                    for item in self.catalog.items
+                    if item.asset_type in (kind, catalog_kind)
+                    and item.asset_name is not None
+                    and item.asset_name.removesuffix(".png") == target
+                ),
+                None,
+            )
+            if matched is not None:
+                resolved_key = str(matched.asset_id)
+                resolved_entry = primary.get(resolved_key)
+                if resolved_entry is not None:
+                    return resolved_key, resolved_entry
+        return None
+
+    async def character_layers(
+        self, character: DesktopCharacter, *, sleeping: bool = False
+    ) -> tuple[bytes | None, bytes | None, tuple[float, float]]:
+        """只读本地桌宠角色分层：(头部/主图, 身体前爪, 配件偏移)；未更新 body1 时自动回退完整主图。"""
+        async with self.raw_cache_lock:
+            resolved = self._resolve_asset_entry(character, "character_skin")
+            if resolved is None:
+                offset = (float(character.x or 0.0), float(character.y or 0.0))
+                return None, None, offset
+            _, entry = resolved
+            offset = (entry.offset_x, entry.offset_y)
+            body = await self._read_verified_relative(entry.body1.url) if entry.body1 is not None else None
+            if sleeping and entry.head2 is not None:
+                head2 = await self._read_verified_relative(entry.head2.url)
+                if head2 is not None:
+                    return head2, body, offset
+            if body is not None and entry.head1 is not None:
+                head1 = await self._read_verified_relative(entry.head1.url)
+                if head1 is not None:
+                    return head1, body, offset
+            full = await self._read_verified_relative(entry.url)
+            if full is not None:
+                return full, None, offset
+            if entry.head1 is not None:
+                head1 = await self._read_verified_relative(entry.head1.url)
+                if head1 is not None:
+                    return head1, None, offset
+            return None, None, offset
+
+    async def desktop_asset_image(self, asset: DesktopAsset, kind: str) -> bytes | None:
+        """只读本地配件或表情原图，缺失时返回 None。"""
+        async with self.raw_cache_lock:
+            resolved = self._resolve_asset_entry(asset, kind)
+            if resolved is None:
+                return None
+            _, entry = resolved
+            return await self._read_verified_relative(entry.url)
 
     async def item_image(self, asset_id: str | int, rarity: str) -> bytes | None:
         """只读本地原图，推送过程不等待网络下载。"""

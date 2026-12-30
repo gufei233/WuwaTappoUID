@@ -23,7 +23,6 @@ from .render_common import (
     ellipsize,
     footer,
     header,
-    heading,
     image_key,
     prepared_sprite,
     progress_box,
@@ -140,8 +139,8 @@ def render_atlas_card(
     """绘制一张按稀有度分组的 JPEG；未拥有项保留位置并灰化。"""
     columns = 12 if sum(len(group.items) for group in groups) > 300 else 9
     width = columns * CELL_W + 72
-    heading_top = 257
-    cursor = heading_top + 41 + 18 + (32 if note else 0)
+    progress_top = 136
+    cursor = progress_top + 75 + 18 + (32 if note else 0)
     for group in groups:
         cursor += 36 + math.ceil(len(group.items) / columns) * ROW_H + 18
     if not groups:
@@ -151,10 +150,9 @@ def render_atlas_card(
     canvas = Image.new("RGB", (s(width), s(height)), BG)
     background(canvas, width)
     draw = ImageDraw.Draw(canvas)
-    header(canvas, draw, info, width)
-    progress_box(canvas, draw, 156, progress, width)
-    heading(canvas, draw, heading_top, title, width)
-    cursor = heading_top + 41 + 18
+    header(canvas, draw, info, width, title=title)
+    progress_box(canvas, draw, progress_top, progress, width)
+    cursor = progress_top + 75 + 18
     if note:
         draw_text(draw, width / 2, cursor, 20, note, 15, SOFT, align="center")
         cursor += 32

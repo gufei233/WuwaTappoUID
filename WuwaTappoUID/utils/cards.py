@@ -22,7 +22,7 @@ from .database import Account, ChestRecord, ChestTask, Store, identity
 from .formatting import mask_cuid
 from .render_cache import LocalImage, render_in_thread
 from .render_common import Header, Progress
-from .reply_card import TaskSnapshot, render_account, render_clicks, render_task, stamp
+from .reply_card import PetShowcase, TaskSnapshot, render_account, render_clicks, render_task, stamp
 from .resources import Resources
 from .role_names import match_series_id, resolve_roles, resolve_series
 from .schema import (
@@ -367,23 +367,55 @@ class Cards:
             subscription_text,
         )
 
-    async def desktop_avatar(self, account: Account, info: UserInfo) -> bytes | None:
-        if info.character is None:
-            return None
-        try:
-            raw = await self.resources.character_head(info.character)
-        except OperationStopped:
-            raise
-        except (WuwaError, OSError) as error:
-            if isinstance(error, (ApiError, NetworkError)):
-                detail = error.details
-            elif isinstance(error, WuwaError):
-                detail = str(error)
-            else:
-                detail = type(error).__name__
-            logger.warning(f"[WuwaTappoUID] 桌宠头像暂不可用，使用占位：{detail}。")
-            return None
-        return raw
+    async def pet_showcase(self, info: UserInfo, *, sleeping: bool = False) -> PetShowcase:
+        head: bytes | None = None
+        body: bytes | None = None
+        accessory: bytes | None = None
+        offset: tuple[float, float] = (0.0, 0.0)
+        character_name = ""
+        accessory_name = ""
+        if info.character is not None and info.character.equipped:
+            character_name = self.item_name(info.character.id, info.character.name)
+            try:
+                head, body, offset = await self.resources.character_layers(info.character, sleeping=sleeping)
+            except OperationStopped:
+                raise
+            except (WuwaError, OSError) as error:
+                detail = (
+                    error.details
+                    if isinstance(error, (ApiError, NetworkError))
+                    else str(error)
+                    if isinstance(error, WuwaError)
+                    else type(error).__name__
+                )
+                logger.warning(f"[WuwaTappoUID] 桌宠立绘暂不可用，使用占位：{detail}。")
+        if info.accessory is not None and info.accessory.equipped:
+            accessory_name = self.item_name(info.accessory.id, info.accessory.name)
+            try:
+                accessory = await self.resources.desktop_asset_image(info.accessory, "accessory")
+            except OperationStopped:
+                raise
+            except (WuwaError, OSError):
+                accessory = None
+        emotes: list[tuple[bytes | None, str]] = []
+        for item in info.equipped_emotes[:5]:
+            raw: bytes | None = None
+            try:
+                raw = await self.resources.desktop_asset_image(item, "emote")
+            except OperationStopped:
+                raise
+            except (WuwaError, OSError):
+                raw = None
+            emotes.append((raw, self.item_name(item.id, item.name)))
+        return PetShowcase(
+            head=head,
+            body=body,
+            accessory=accessory,
+            accessory_offset=offset,
+            character_name=character_name,
+            accessory_name=accessory_name,
+            emotes=emotes,
+        )
 
     async def account_summary(
         self,
@@ -397,21 +429,21 @@ class Cards:
         label = account.subscription_text
         snapshot = self.task_snapshot(task, label) if task is not None else None
         profile = await self.header(account, None, event)
-        desktop_avatar = await self.desktop_avatar(account, info)
+        showcase = await self.pet_showcase(info, sleeping=account.device_sleeping)
         rule = await Store.recovery_rule(identity(event.bot_id, event.user_id), account.id)
-        session_label = account.session_label
+        recovery_text = rule.label if rule else "手动恢复"
         if account.device_sleeping and account.verified_at > 0:
-            session_label = f"设备休眠（快照 {stamp(account.verified_at)}）"
+            recovery_text = f"快照 {stamp(account.verified_at)} · {recovery_text}"
         return await render_in_thread(
             render_account,
             profile,
             info,
             mask_cuid(account.cuid),
-            account.domestic,
             snapshot,
             label,
-            desktop_avatar,
-            session_label + " · " + (rule.label if rule else "手动恢复"),
+            showcase,
+            account.session_label,
+            recovery_text,
             account.device_sleeping,
         )
 

@@ -17,7 +17,6 @@ from .render_common import (
     ellipsize,
     footer,
     header,
-    heading,
     runs,
     s,
     width_of,
@@ -33,7 +32,7 @@ def panel(draw: ImageDraw.ImageDraw, top: float, bottom: float) -> None:
 
 
 def donut(draw: ImageDraw.ImageDraw, stats: ChestStatistics) -> None:
-    cx, cy, radius, inner = 247, 395, 142, 85
+    cx, cy, radius, inner = 247, 333, 142, 85
     bounds = (s(cx - radius), s(cy - radius), s(cx + radius), s(cy + radius))
     draw.ellipse(bounds, fill=(242, 227, 203))
     angle = -90.0
@@ -55,8 +54,8 @@ def donut(draw: ImageDraw.ImageDraw, stats: ChestStatistics) -> None:
     text = f"{stats.total:,}"
     text_width = width_of(runs(text, 56))
     size = min(56, max(18, int(56 * s(158) / text_width)))
-    draw_text(draw, cx, 354, 74, text, size, BROWN, align="center")
-    draw_text(draw, cx, 426, 26, "累计开箱", 19, BROWN, align="center")
+    draw_text(draw, cx, 292, 74, text, size, BROWN, align="center")
+    draw_text(draw, cx, 364, 26, "累计开箱", 19, BROWN, align="center")
 
 
 def render_statistics(
@@ -73,33 +72,32 @@ def render_statistics(
         detail_notes.append(f"物品详情异常 {stats.invalid} 次，请主人检查原始流水。")
     if detail_notes:
         detail_notes.append(f"占比、消耗及排名仅统计详情有效的 {stats.known} 次。")
-    rank_top = 584 + len(detail_notes) * 24
+    rank_top = 522 + len(detail_notes) * 24
     rank_bottom = rank_top + 70 + max(1, len(top)) * 50
     note_top = rank_bottom + 18
     footer_top = note_top + 27
     canvas = Image.new("RGB", (s(WIDTH), s(footer_top + 50)), BG)
     background(canvas)
     draw = ImageDraw.Draw(canvas)
-    header(canvas, draw, info)
-    heading(canvas, draw, 142, "开箱统计")
-    draw_text(draw, WIDTH / 2, 195, 26, caption, 17, SOFT, align="center")
+    header(canvas, draw, info, title="开箱统计")
+    draw_text(draw, WIDTH / 2, 132, 26, caption, 17, SOFT, align="center")
 
-    panel(draw, 230, 560)
+    panel(draw, 168, 498)
     donut(draw, stats)
-    draw_text(draw, 432, 253, 30, "稀有度分布", 23, BROWN)
+    draw_text(draw, 432, 191, 30, "稀有度分布", 23, BROWN)
     for index, rarity in enumerate(RARITIES):
-        y = 296 + index * 42
+        y = 234 + index * 42
         draw.rounded_rectangle((s(424), s(y), s(830), s(y + 36)), s(16), fill=(253, 243, 228))
         draw.ellipse((s(440), s(y + 9), s(458), s(y + 27)), fill=DOT_COLORS[rarity])
         draw_text(draw, 473, y + 3, 30, RARITY_LABELS[rarity], 20, BROWN)
         draw_text(draw, 644, y + 3, 30, f"{stats.counts[rarity]:,} 次", 19, BROWN, align="right")
         percent = f"{stats.counts[rarity] / stats.known:.1%}" if stats.known else "—"
         draw_text(draw, 815, y + 3, 30, percent, 19, SOFT, align="right")
-    draw.line((s(424), s(483), s(830), s(483)), fill=BORDER, width=s(1))
-    draw_text(draw, 432, 497, 30, "累计消耗点击", 19, BROWN)
-    draw_text(draw, 824, 492, 38, f"{stats.clicks:,}", 25, BROWN, align="right")
+    draw.line((s(424), s(421), s(830), s(421)), fill=BORDER, width=s(1))
+    draw_text(draw, 432, 435, 30, "累计消耗点击", 19, BROWN)
+    draw_text(draw, 824, 430, 38, f"{stats.clicks:,}", 25, BROWN, align="right")
     for index, message in enumerate(detail_notes):
-        draw_text(draw, WIDTH / 2, 567 + index * 24, 22, message, 13, SOFT, align="center")
+        draw_text(draw, WIDTH / 2, 505 + index * 24, 22, message, 13, SOFT, align="center")
 
     panel(draw, rank_top, rank_bottom)
     draw.rounded_rectangle((s(42), s(rank_top + 6), s(858), s(rank_top + 48)), s(18), fill=(233, 237, 211))

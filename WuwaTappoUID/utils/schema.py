@@ -200,11 +200,22 @@ def token_expiry(value: int | float | str | None) -> float:
     return number / 1000 if number >= 1_000_000_000_000 else number
 
 
-class DesktopCharacter(BaseModel):
-    """user/me 当前桌宠外观；字段与官方客户端 appearanceAssetId/Name 一致。"""
+class DesktopAsset(BaseModel):
+    """user/me 当前穿戴的桌宠外观项（角色、配件或快捷表情）。"""
 
     id: int | str
     name: str = ""
+    x: int | float | None = None
+    y: int | float | None = None
+    my_x: int | float | None = None
+    my_y: int | float | None = None
+
+    @property
+    def equipped(self) -> bool:
+        return str(self.id).strip() not in ("", "0") or bool(self.name.strip())
+
+
+DesktopCharacter = DesktopAsset
 
 
 class UserInfo(BaseModel):
@@ -220,10 +231,16 @@ class UserInfo(BaseModel):
     is_domestic: Literal[0, 1] | None = None
     room_no: str | int | None = None
     character: DesktopCharacter | None = None
+    accessory: DesktopAsset | None = None
+    emote: list[DesktopAsset] | None = None
     total_click_count: int
     total_click_consume: int
     left_treasure_chest: int
     right_treasure_chest: int
+
+    @property
+    def equipped_emotes(self) -> list[DesktopAsset]:
+        return [item for item in (self.emote or ()) if item.equipped]
 
     @property
     def display_name(self) -> str:
@@ -333,11 +350,15 @@ class AssetLayer(BaseModel):
 
 
 class AssetEntry(BaseModel):
-    """外观清单中的主图、物品映射和桌宠 head1 头像层。"""
+    """外观清单中的主图、物品映射、配件偏移和桌宠 body1/head1/head2 分层。"""
 
     url: str
     height_light_id: int | None = None
+    offset_x: float = 0.0
+    offset_y: float = 0.0
+    body1: AssetLayer | None = None
     head1: AssetLayer | None = None
+    head2: AssetLayer | None = None
 
 
 class AssetManifest(BaseModel):
@@ -355,8 +376,14 @@ class AssetManifest(BaseModel):
             for asset_id, entry in group.items()
         }
 
+    def body_images(self) -> dict[str, str]:
+        return {asset_id: entry.body1.url for asset_id, entry in self.character_skin.items() if entry.body1 is not None}
+
     def head_images(self) -> dict[str, str]:
         return {asset_id: entry.head1.url for asset_id, entry in self.character_skin.items() if entry.head1 is not None}
+
+    def sleep_head_images(self) -> dict[str, str]:
+        return {asset_id: entry.head2.url for asset_id, entry in self.character_skin.items() if entry.head2 is not None}
 
     def lookup(self, asset_id: str) -> str:
         for group in (self.character_skin, self.accessory, self.emote):
