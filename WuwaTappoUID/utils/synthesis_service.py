@@ -69,8 +69,7 @@ async def _synthesize(
     bag_current = True
     run_id = new_id()
     async with service.heavy_operation(event, "合成", on_started, request_scope=request_scope) as (binding, account):
-        await service._local_or_refresh(account, touch_activity=True)
-        items = await service.read_bag(account)
+        items = await service.command_read(account, bag=True)
         owned_before = {str(item.asset_id) for item in items if item.quantity > 0}
         highest = {} if options.same_level else highest_tiers(await service.api.atlas())
         while True:
@@ -128,6 +127,8 @@ async def _synthesize(
             except ApiError as error:
                 record.state, record.error = "rejected", str(error)
                 await _save_or_stash(service, record)
+                if error.is_device_sleep:
+                    await service.mark_sleeping(account)
                 if error.is_auth:
                     logger.info(f"[WuwaTappoUID] CUID {mask_cuid(account.cuid)}：合成鉴权被拒绝，{error.details}。")
                     if service.database_ready:

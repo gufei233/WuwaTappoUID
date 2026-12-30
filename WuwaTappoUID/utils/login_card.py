@@ -14,7 +14,7 @@ def render_login(url: str) -> bytes:
     draw = ImageDraw.Draw(canvas)
     paste_asset(canvas, "logo.webp", 36, 30, 196)
     draw_text(draw, 614, 43, 46, "WuwaTappo 登录", 34, BROWN, align="right")
-    draw_text(draw, 614, 100, 23, "国服账号登录", 16, SOFT, align="right", rounded=False, weight=500)
+    draw_text(draw, 614, 100, 23, "国服登录 · 绑定后电脑端可能休眠", 16, SOFT, align="right", rounded=False, weight=500)
     draw.rounded_rectangle((s(36), s(143), s(614), s(145)), radius=s(1), fill=(238, 215, 182))
     draw_text(draw, 36, 175, 29, "请使用浏览器扫码，登录本人国服账号", 20, SOFT, rounded=False)
     draw.rounded_rectangle((s(126), s(220), s(524), s(618)), radius=s(22), fill=(255, 250, 239))

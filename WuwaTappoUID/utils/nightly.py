@@ -8,7 +8,7 @@ from gsuid_core.models import Event
 
 from .command_text import command_hint, command_prefix
 from .database import ChestTask, Notice, RecoverySchedule, Store, new_id
-from .schema import ApiError, AuthenticationError, OperationStopped, WuwaError
+from .schema import OperationStopped, WuwaError
 
 ZONE = timezone(timedelta(hours=8))
 JOB = "WuwaTappoUID:xw-nightly"
@@ -17,12 +17,26 @@ HOURS.update({f"{n:02}": n for n in range(10)})
 HOURS["关闭"] = -1
 
 
-async def configure(service, event, argument: str):
+def next_check(rule: RecoverySchedule | None, now: datetime | None = None) -> float | None:
+    if rule is None or rule.hour < 0 or rule.immediate:
+        return None
+    now = now or datetime.now(ZONE)
+    target = now.replace(hour=rule.hour, minute=0, second=0, microsecond=0)
+    if target <= now or rule.last_day == now.date().isoformat():
+        target += timedelta(days=1)
+    return target.timestamp()
+
+
+def before_expiry(rule: RecoverySchedule | None, task: ChestTask) -> bool:
+    stamp = next_check(rule)
+    return stamp is not None and stamp < task.expires_at
+
+
+async def configure(service, event, argument: str, *, immediate: bool | None = None):
     from .service import identity
 
-    if argument not in HOURS:
+    if immediate is None and argument not in HOURS:
         raise WuwaError(command_hint("用法：wt定时恢复 0 至 23，或 wt定时恢复 关闭。"))
-    hour = HOURS[argument]
     service.require_database()
     async with service.user_lock(identity(event.bot_id, event.user_id)):
         binding = await service.user_binding(event)
@@ -30,25 +44,62 @@ async def configure(service, event, argument: str):
             rule = await Store.recovery_rule(binding.id, binding.account_id)
             if rule is None:
                 rule = RecoverySchedule(owner_id=binding.id, account_id=binding.account_id)
-            rule.hour = hour
-            await Store.save(rule)
-            if hour < 0:
-                return "已关闭当前账号的定时恢复，宝箱任务不变。"
+            if immediate is None:
+                rule.hour = HOURS[argument]
+                if rule.hour >= 0:
+                    rule.immediate = False
+            else:
+                rule.immediate = immediate
+                if immediate:
+                    rule.hour = -1
             task = await Store.task(binding.account_id)
-            action = ""
-            if (
-                not task
-                or task.owner_id != binding.id
-                or task.remaining() <= 0
-                or task.status not in ("active", "paused")
-            ):
-                action = command_hint(" 发送 wt宝箱 开启自动开箱后生效。")
-            elif not eligible(task):
-                action = " 当前任务已暂停，请手动恢复。"
-            return (
-                f"已设为每天北京时间 {hour:02}:00 检查当前账号。必要时重登或激活，其他设备可能休眠。"
-                f"发送 {command_prefix()}定时恢复 关闭 可取消。{action}"
-            )
+            account = await Store.account(binding.account_id)
+            if not account:
+                raise WuwaError("绑定的账号数据缺失。")
+            message = f"当前账号已设为{rule.label}。"
+            if rule.immediate or rule.hour >= 0:
+                message += "激活或免验证重登可能让电脑端休眠。"
+                if not account.plugin_device and not account.can_recover(binding.id):
+                    message += command_hint("外部或未知设备不能自动激活，请先 wt登录。")
+            if not task or task.owner_id != binding.id or not eligible(task):
+                await Store.save(rule)
+                return message + (
+                    command_hint(" 可发送 wt宝箱 开启新任务。") if not task or task.remaining() <= 0 else ""
+                )
+            task.recovery_pending = False
+            waiting = task.status == "paused" or account.renew_unsupported
+            if waiting and rule.immediate:
+                task.recovery_pending = True
+                task.last_recovery = 0
+            elif waiting:
+                check = next_check(rule)
+                if check is None or check >= task.expires_at:
+                    message += command_hint(" 本轮到期前没有定时恢复，请发送 wt恢复。")
+                else:
+                    message += f" 下次检查 {datetime.fromtimestamp(check, ZONE):%m-%d %H:%M}。"
+            await Store.save(rule, task)
+    if task.recovery_pending:
+        result = await check_task(service, task, None)
+        if result:
+            message += " " + result
+    return message
+
+
+async def pause_notice(task, account, reason: str) -> Notice | None:
+    """由调用方与任务一起保存。只有实际能在到期前恢复才省略暂停提醒。"""
+    task.recovery_pending = False
+    rule = await Store.recovery_rule(task.owner_id, task.account_id)
+    needs_login = task.pause_reason == "auth" or account.renew_unsupported or not account.plugin_device
+    can_handle = account.can_recover(task.owner_id) if needs_login else account.plugin_device
+    if can_handle and eligible(task):
+        if rule and rule.immediate and time.time() - task.last_recovery >= 60:
+            task.recovery_pending = True
+            return None
+        if before_expiry(rule, task):
+            return None
+        if rule and rule.hour >= 0:
+            reason += " 下次定时恢复已赶不上本轮到期。"
+    return Notice(subscription_id=task.subscription_id, account_id=task.account_id, text=reason)
 
 
 def eligible(task: ChestTask | None) -> bool:
@@ -69,13 +120,6 @@ def login_notice(task, account):
         return None
     if account.token_state == "expired":
         reason = "桌宠自动开箱已暂停，无法自动恢复。"
-    elif (
-        task.status == "active"
-        and account.token_state == "ready"
-        and account.sdk_owner_id == task.owner_id
-        and 0 < account.sdk_expires_at <= time.time()
-    ):
-        reason = "桌宠免验证恢复凭据已到期，当前开箱仍在运行。"
     else:
         return None
     task.xw_login_notice = "xwla" + new_id()[4:]
@@ -112,7 +156,7 @@ async def check_task(service, snapshot, tick):
     async with service.user_lock(snapshot.owner_id):
         async with service.account_lock(snapshot.account_id):
             task = await Store.task(snapshot.account_id)
-            day = tick.date().isoformat()
+            automatic = tick is None
             if (
                 not task
                 or not eligible(task)
@@ -124,7 +168,12 @@ async def check_task(service, snapshot, tick):
             ):
                 return
             rule = await Store.recovery_rule(task.owner_id, task.account_id)
-            if not rule or rule.hour != tick.hour or rule.last_day == day:
+            if not rule:
+                return
+            if automatic:
+                if not rule.immediate or not task.recovery_pending:
+                    return
+            elif rule.hour != tick.hour or rule.last_day == tick.date().isoformat():
                 return
             binding = await Store.binding(task.owner_id)
             if (
@@ -137,32 +186,34 @@ async def check_task(service, snapshot, tick):
             account = await Store.account(task.account_id)
             if not account:
                 return
-            # 先记录日期防止重载重复交换。不切换用户当前选中的账号。
-            rule.last_day = day
-            await Store.save(rule)
-            if account.token_state != "expired" or account.can_recover(task.owner_id):
-                try:
-                    await service._recover_locked(event, binding, account, task, nightly=True)
-                except AuthenticationError:
-                    pass
-                except ApiError as error:
-                    if error.code not in (12001, 12002, 12003, 12005, 12006):
-                        raise
-                    await Store.save(
-                        Notice(
-                            subscription_id=task.subscription_id,
-                            account_id=task.account_id,
-                            text="定时恢复未完成。" + str(error),
-                        )
+            # 调用前持久化本次授权，热重载后不重复换取凭据。
+            if not automatic:
+                rule.last_day = tick.date().isoformat()
+            task.recovery_pending = False
+            task.last_recovery = time.time()
+            await Store.save(rule, task)
+            try:
+                answer = await service._recover_locked(event, binding, account, task, nightly=True)
+            except OperationStopped:
+                raise
+            except WuwaError as error:
+                answer = str(error)
+            else:
+                if not answer:
+                    service.wake_notices()
+                    return "已完成恢复检查。" if automatic else None
+            current = await Store.task(snapshot.account_id)
+            if current and current.run_id == snapshot.run_id and current.subscription_id == snapshot.subscription_id:
+                mode = "自动" if automatic else "定时"
+                await Store.save(
+                    Notice(
+                        subscription_id=current.subscription_id,
+                        account_id=account.id,
+                        text=mode + "恢复未完成。" + answer,
                     )
-            account = await Store.account(snapshot.account_id)
-            task = await Store.task(snapshot.account_id)
-            if not account or not task or not eligible(task) or task.run_id != snapshot.run_id:
-                return
-            notice = login_notice(task, account)
-            if notice:
-                await Store.save(task, notice)
+                )
     service.wake_notices()
+    return "恢复未完成，请查看原会话的通知。"
 
 
 async def sweep(service, tick=None):

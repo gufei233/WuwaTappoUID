@@ -20,6 +20,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from . import login_remote
 from .command_text import command_hint
 from .database import Account, LoginSession, Store, identity
+from .devices import recover_device
 from .diagnostics import log_exception, measure
 from .formatting import mask_cuid
 from .login_card import render_login
@@ -67,6 +68,9 @@ class PendingLoginCheckpoint(BaseModel):
     sdk: SdkLogin | None = Field(default=None, repr=False)
     sdk_expires_at: float = 0
     token_expires_at: float = 0
+    device_id: str = ""
+    activated: bool = False
+    login_inactive: bool = False
     expiry_error: str = ""
     info: UserInfo | None = None
     outcome_status: str = "success"
@@ -295,7 +299,7 @@ class LoginManager:
         if remote is not None:
             self.ensure_worker(key, external=True)
         url = base + "/wuwatappouid/i/" + state
-        text = "请在5分钟内打开链接登录本人国服账号，请勿转发。\n" + url
+        text = "请在5分钟内登录本人国服账号，请勿转发。绑定机器人设备后，电脑端可能休眠。\n" + url
         if not settings.get_config("login_send_qrcode").data:
             return [text]
         try:
@@ -428,6 +432,8 @@ class LoginManager:
                             cuid=sdk.cuid,
                             expected_digest=expected,
                             token=result.token,
+                            device_id=result.device_id or "",
+                            login_inactive=result.is_active == 0,
                             sdk=sdk,
                             sdk_expires_at=time.time() + sdk.expires_in if sdk.expires_in > 0 else 0,
                         )
@@ -493,6 +499,8 @@ class LoginManager:
                                 phase="verify",
                                 expected_digest=cred.expected_digest,
                                 token=cred.token,
+                                device_id=cred.device_id,
+                                login_inactive=cred.login_inactive,
                                 sdk=cred.sdk,
                                 sdk_expires_at=cred.sdk_expires_at,
                                 token_expires_at=cred.token_expires_at,
@@ -578,6 +586,8 @@ class LoginManager:
                     checkpoint.sdk,
                     checkpoint.sdk_expires_at,
                     checkpoint.token_expires_at,
+                    checkpoint.device_id,
+                    checkpoint.login_inactive,
                 )
                 if not saved:
                     await self._superseded(checkpoint)
@@ -594,7 +604,23 @@ class LoginManager:
                     await self._superseded(checkpoint)
                     return
                 try:
-                    info = await self.network(self.service.api.me, checkpoint.token, fresh=True)
+                    expected = await self.service.api.device.for_account(checkpoint.account_id)
+                    info, expiry, activated = await self.network(
+                        recover_device,
+                        self.service.api,
+                        checkpoint.token,
+                        checkpoint.cuid,
+                        1,
+                        device_key=checkpoint.account_id,
+                        allow_activate=bool(checkpoint.sdk),
+                        login_inactive=checkpoint.login_inactive,
+                    )
+                    if expiry:
+                        checkpoint.token_expires_at = expiry
+                        checkpoint.expiry_error = ""
+                    checkpoint.activated = activated
+                    if checkpoint.sdk and (info.active_device_id == expected or info.device_id == expected):
+                        checkpoint.device_id = expected
                     if (
                         str(info.cuid) != checkpoint.cuid
                         or (info.is_domestic is not None and info.is_domestic != 1)
@@ -607,7 +633,9 @@ class LoginManager:
                     checkpoint.outcome_status = (
                         "failed" if isinstance(error, ApiError) and error.is_auth else "verifying"
                     )
-                    if isinstance(error, DataError):
+                    if isinstance(error, DataError) or (
+                        isinstance(error, ApiError) and error.code in (12001, 12003, 12005, 12006, 12009)
+                    ):
                         checkpoint.outcome_status = "failed"
                     if checkpoint.outcome_status == "failed" and checkpoint.token:
                         self.service.api.retire_token(checkpoint.token)
@@ -624,7 +652,7 @@ class LoginManager:
             if checkpoint.phase == "bind":
                 assert checkpoint.info is not None
                 bound, old_token = await LoginStore.bind(
-                    key, token_digest, checkpoint.info, checkpoint.token_expires_at
+                    key, token_digest, checkpoint.info, checkpoint.token_expires_at, checkpoint.device_id
                 )
                 if not bound:
                     await self._superseded(checkpoint)
@@ -663,6 +691,8 @@ class LoginManager:
                             + self.service.user_reason(error)
                             + command_hint("；可稍后用 wt恢复。")
                         )
+                    if checkpoint.activated:
+                        note += "\n已激活机器人设备，电脑端可能进入休眠。"
                     if checkpoint.expiry_error:
                         note += "\n登录态有效期格式异常，已保留新 token：" + checkpoint.expiry_error
                     note += (

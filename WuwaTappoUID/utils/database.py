@@ -85,6 +85,11 @@ class Account(SQLModel, table=True):
     token_expires_at: float = Field(default=0, sa_column=_float64())
     token_renew_after: float = Field(default=0, sa_column=_float64())
     token_state: str = Field(default="ready", max_length=32)
+    token_source: str = Field(default="", max_length=12)
+    device_id: str = Field(default="", max_length=64)
+    device_sleeping: bool = False
+    renew_unsupported: bool = False
+    pending_login: str = Field(default="", sa_column=Column(Text, nullable=False), repr=False)
     sdk_token: str = Field(default="", sa_column=Column(Text, nullable=False), repr=False)
     sdk_openid: str = Field(default="", max_length=128)
     sdk_username: str = Field(default="", max_length=128)
@@ -125,6 +130,34 @@ class Account(SQLModel, table=True):
     def subscription_text(self) -> str:
         return subscription_label(self.subscribed, self.subscribe_threshold, self.subscribe_role_names)
 
+    @property
+    def plugin_device(self) -> bool:
+        return self.token_source == "plugin" and self.device_id not in ("", "legacy")
+
+    @property
+    def session_label(self) -> str:
+        if self.token_state == "expired":
+            return "登录已失效"
+        if self.token_state == "recovering" or self.pending_login:
+            return "待验证"
+        if self.device_sleeping:
+            return "设备休眠"
+        if self.renew_unsupported:
+            return "可用，无法续期"
+        if self.token_source == "manual":
+            return "外部登录"
+        return "机器人设备" if self.plugin_device else "待确认设备"
+
+    def set_session(self, token: str, source: str, device_id: str, expires_at: float) -> None:
+        self.token = token
+        self.token_source = source
+        self.device_id = device_id
+        self.token_state = "ready"
+        self.device_sleeping = self.renew_unsupported = False
+        self.token_expires_at = expires_at
+        self.token_renew_after = 0
+        self.pending_login = ""
+
     def clear_sdk(self) -> None:
         self.sdk_token = self.sdk_openid = self.sdk_username = self.sdk_owner_id = ""
         self.sdk_expires_at = 0
@@ -136,7 +169,6 @@ class Account(SQLModel, table=True):
             and self.sdk_token
             and self.sdk_openid
             and self.sdk_username
-            and self.sdk_expires_at > time.time()
         )
 
 
@@ -163,6 +195,13 @@ class RecoverySchedule(SQLModel, table=True):
     account_id: str = Field(primary_key=True, max_length=64)
     hour: int = -1
     last_day: str = Field(default="", max_length=10)
+    immediate: bool = False
+
+    @property
+    def label(self) -> str:
+        if self.immediate:
+            return "即时自动激活"
+        return f"每天 {self.hour:02}:00 恢复" if self.hour >= 0 else "手动恢复"
 
 
 class LoginSession(SQLModel, table=True):
@@ -206,6 +245,8 @@ class ChestTask(SQLModel, table=True):
     successes: int = 0
     failures: int = 0
     xw_login_notice: str = Field(default="", max_length=32)
+    recovery_pending: bool = False
+    last_recovery: float = Field(default=0, sa_column=_float64())
     paused_at: float | None = Field(default=None, sa_column=_float64(nullable=True))
 
     @property
@@ -331,11 +372,19 @@ ADDED_COLUMNS = {
         "token_expires_at": "DOUBLE PRECISION NOT NULL DEFAULT 0",
         "token_renew_after": "DOUBLE PRECISION NOT NULL DEFAULT 0",
         "token_state": "VARCHAR(32) NOT NULL DEFAULT 'ready'",
+        "token_source": "VARCHAR(12) NOT NULL DEFAULT ''",
+        "device_id": "VARCHAR(64) NOT NULL DEFAULT ''",
+        "device_sleeping": "BOOLEAN NOT NULL DEFAULT FALSE",
+        "renew_unsupported": "BOOLEAN NOT NULL DEFAULT FALSE",
+        "pending_login": "TEXT NOT NULL DEFAULT ''",
         "bag_snapshot": "TEXT NOT NULL DEFAULT ''",
     },
+    "wt_xw_recovery": {"immediate": "BOOLEAN NOT NULL DEFAULT FALSE"},
     "wt_chest_task": {
         "paused_at": "DOUBLE PRECISION DEFAULT NULL",
         "xw_login_notice": "VARCHAR(32) NOT NULL DEFAULT ''",
+        "recovery_pending": "BOOLEAN NOT NULL DEFAULT FALSE",
+        "last_recovery": "DOUBLE PRECISION NOT NULL DEFAULT 0",
     },
     # 已有记录不重新推送；新记录由模型显式写入空 notice_id。
     "wt_chest_record": {
@@ -722,7 +771,7 @@ class Store:
     @with_read_session
     async def operational_statistics(cls, session: AsyncSession) -> dict[str, int | float | None]:
         result: dict[str, int | float | None] = dict.fromkeys(
-            ("active", "manual", "auth", "clicks", "failure", "route", "pending", "unroutable"), 0
+            ("active", "manual", "auth", "device", "clicks", "failure", "route", "pending", "unroutable"), 0
         )
         result["oldest"] = None
         tasks = await session.execute(
@@ -785,10 +834,9 @@ class Store:
         if not links and not current_bindings:
             account = await session.get(Account, account_id)
             if account is not None:
-                account.token = ""
+                account.set_session("", "", "", 0)
                 account.clear_sdk()
                 account.token_state = "expired"
-                account.token_expires_at = account.token_renew_after = 0
             result = await session.execute(
                 select(ChestRecord)
                 .where(
@@ -1130,6 +1178,7 @@ class Store:
         result = await session.execute(
             select(col(Account.id)).where(
                 Account.token_state == "ready",
+                col(Account.renew_unsupported).is_(False),
                 Account.token != "",
                 or_(Account.token_expires_at == 0, Account.token_expires_at <= deadline),
                 Account.token_renew_after <= now,

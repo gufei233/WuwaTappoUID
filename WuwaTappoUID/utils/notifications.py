@@ -228,8 +228,14 @@ async def _flush_notices(service: "Service") -> None:
 def _renew_reminder_valid(notice: Notice, task: ChestTask | None, now: float) -> bool:
     if notice.id.startswith("xwla"):
         from .nightly import eligible
-        return bool(task and eligible(task) and task.run_id == notice.task_run_id
-                    and task.subscription_id == notice.subscription_id and task.xw_login_notice == notice.id)
+
+        return bool(
+            task
+            and eligible(task)
+            and task.run_id == notice.task_run_id
+            and task.subscription_id == notice.subscription_id
+            and task.xw_login_notice == notice.id
+        )
     if not notice.task_run_id:
         return True
     if task is None or task.status != "active" or task.run_id != notice.task_run_id:
@@ -350,7 +356,10 @@ async def _flush_account_notices(service: "Service", key: str) -> None:
                 )
                 bag_waiting = bool(unchecked)
             except WuwaError as error:
-                if isinstance(error, ApiError) and error.code == 10014:
+                if isinstance(error, ApiError) and error.is_device_sleep:
+                    bag_degraded = bool(unchecked)
+                    await service.failures.success("notice-bag:" + key)
+                elif isinstance(error, ApiError) and error.code == 10014:
                     bag_waiting = bool(unchecked)
                 else:
                     failure = await service.failures.fail(

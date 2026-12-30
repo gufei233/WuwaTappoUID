@@ -18,7 +18,7 @@ from .atlas_card import RARITIES as ATLAS_RARITIES
 from .atlas_card import AtlasGroup, AtlasItem, render_atlas_card
 from .backpack import ATLAS_USAGE, BAG_USAGE, BagFilter
 from .chest_card import Card, render_chest_card
-from .database import Account, ChestRecord, ChestTask, Store
+from .database import Account, ChestRecord, ChestTask, Store, identity
 from .formatting import mask_cuid
 from .render_cache import LocalImage, render_in_thread
 from .render_common import Header, Progress
@@ -398,6 +398,7 @@ class Cards:
         snapshot = self.task_snapshot(task, label) if task is not None else None
         profile = await self.header(account, None, event)
         desktop_avatar = await self.desktop_avatar(account, info)
+        rule = await Store.recovery_rule(identity(event.bot_id, event.user_id), account.id)
         return await render_in_thread(
             render_account,
             profile,
@@ -407,6 +408,7 @@ class Cards:
             snapshot,
             label,
             desktop_avatar,
+            account.session_label + " · " + (rule.label if rule else "手动恢复"),
         )
 
     async def click_summary(

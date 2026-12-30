@@ -42,6 +42,7 @@ PAUSE_LABELS = {
     "manual": "手动暂停",
     "auth": "登录态失效",
     "device": "设备休眠",
+    "conflict": "连接冲突",
     "clicks": "点击不足",
     "failure": "连续失败",
     "route": "通知路由失效",
@@ -180,6 +181,7 @@ def render_account(
     task: TaskSnapshot | None,
     subscription_text: str,
     desktop_avatar: bytes | None,
+    recovery: str = "",
 ) -> bytes:
     now = time.time()
     canvas, draw = base(profile, "账号信息", 757)
@@ -201,7 +203,16 @@ def render_account(
         text(draw, 98, 256, "头像暂不可用" if info.character is not None else "未设置", 13, SOFT, align="center")
     text(draw, 154, 249, info.display_name, 25, line=36, rounded=False, weight=700, limit=270)
     text(draw, 840, 245, f"CUID {cuid}", 18, align="right", limit=278)
-    text(draw, 840, 278, "国服" if domestic else "海外", 14, SOFT, align="right")
+    text(
+        draw,
+        840,
+        278,
+        ("国服" if domestic else "海外") + (" · " + recovery if recovery else ""),
+        14,
+        SOFT,
+        align="right",
+        limit=400,
+    )
     stats(canvas, draw, 332, info)
     for index, side in enumerate(("left", "right")):
         x, top = 36 + 422 * index, 474

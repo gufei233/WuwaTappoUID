@@ -24,6 +24,8 @@ class PendingCredential(BaseModel):
     expected_digest: str = ""
     token: str = Field(default="", repr=False)
     token_expires_at: float = 0
+    device_id: str = ""
+    login_inactive: bool = False
     sdk: SdkLogin | None = Field(default=None, repr=False)
     sdk_expires_at: float = 0
 
@@ -84,6 +86,8 @@ class LoginStore:
         sdk: SdkLogin | None,
         sdk_expires_at: float,
         token_expires_at: float,
+        device_id: str,
+        login_inactive: bool,
     ) -> bool:
         row = await session.get(LoginSession, key)
         if row is None or row.status not in ("processing", "verifying"):
@@ -108,6 +112,8 @@ class LoginStore:
             expected_digest=expected,
             token=token,
             token_expires_at=token_expires_at,
+            device_id=device_id,
+            login_inactive=login_inactive,
             sdk=sdk,
             sdk_expires_at=sdk_expires_at,
         ).model_dump_json()
@@ -118,7 +124,7 @@ class LoginStore:
     @timed("login-write", slow=2)
     @with_session
     async def bind(
-        cls, session: AsyncSession, key: str, token_digest: str, info: UserInfo, expires_at: float
+        cls, session: AsyncSession, key: str, token_digest: str, info: UserInfo, expires_at: float, device_id: str
     ) -> tuple[bool, str]:
         row = await session.get(LoginSession, key)
         if row is None or row.status != "verifying" or row.token_digest != token_digest:
@@ -173,11 +179,8 @@ class LoginStore:
                 return False, ""
             if current != token_digest:
                 old_token = account.token
-        account.token = cred.token
-        account.token_state = "ready"
-        account.token_expires_at = expires_at
-        account.token_renew_after = 0
-        if cred.sdk is not None and cred.sdk_expires_at:
+        account.set_session(cred.token, "plugin", device_id, expires_at)
+        if cred.sdk is not None:
             account.sdk_token = cred.sdk.token
             account.sdk_openid = cred.sdk.sdk_openid
             account.sdk_username = cred.sdk.username

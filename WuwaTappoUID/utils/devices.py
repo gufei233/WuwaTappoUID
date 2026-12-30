@@ -1,10 +1,11 @@
-"""多设备登录。只在用户恢复或授权的定时恢复中切换活跃设备。"""
+"""仅对插件登录的设备执行授权激活，外部会话只做验证。"""
 
 import asyncio
 import hashlib
 import re
 import sys
 import time
+from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -18,6 +19,9 @@ if TYPE_CHECKING:
 DEVICES = "/api/frontend/user/devices"
 DEVICE_NAME = "WuwaTappoUID"
 PLATFORM = {"win32": "windows", "darwin": "macos"}.get(sys.platform, sys.platform)
+EXTERNAL = "无法确认插件设备归属，请通过 wt登录 绑定独立设备。"
+activation_note: ContextVar[str] = ContextVar("wt_activation_note", default="")
+ACTIVATED = "已激活机器人设备，其他设备可能已休眠。切回电脑后，自动开箱可能暂停。"
 INVALID = "无法确认当前设备已激活，已保留登录态，请检查桌宠的登录设备。"
 
 
@@ -86,7 +90,15 @@ async def _activate(api: "WuwaAPI", token: str, expected: str) -> tuple[str, flo
 
 
 async def recover_device(
-    api: "WuwaAPI", token: str, cuid: str, domestic: int, *, device_key: str = ""
+    api: "WuwaAPI",
+    token: str,
+    cuid: str,
+    domestic: int,
+    *,
+    device_key: str = "",
+    device_id: str | None = None,
+    allow_activate: bool = True,
+    login_inactive: bool = False,
 ) -> tuple[UserInfo, float, bool]:
     """只重读资料，不重放触发休眠的开箱、合成或点击请求。"""
     activated = False
@@ -94,23 +106,24 @@ async def recover_device(
     try:
         info = await api.me(token, fresh=True)
     except ApiError as error:
-        if error.code != 12002:
+        if not error.is_device_sleep:
             raise
         info = None
-    if info is not None and not info.active_device_id:
-        return info, deadline, activated
-
-    expected = await api.device.for_account(device_key or cuid)
     if info is not None:
         if str(info.cuid) != cuid or info.is_domestic not in (None, domestic):
             raise DataError("账号或区服不一致，未切换设备。")
-        if info.active_device_id == expected:
+    if not allow_activate:
+        if info is None:
+            raise WuwaError(command_hint(EXTERNAL))
+        return info, deadline, False
+
+    expected = device_id or await api.device.for_account(device_key or cuid)
+    if info is not None:
+        current_id = getattr(info, "device_id", None)
+        if current_id and current_id not in (expected, "legacy"):
+            raise DataError(INVALID)
+        if info.active_device_id == expected or (not info.active_device_id and not login_inactive):
             return info, deadline, activated
-        if info.active_device_id != "legacy":
-            # 外部手动绑定的 token 可能属于别的客户端，不能把它改名为机器人。
-            devices = await api.request(DEVICES, "GET", token=token)
-            if not isinstance(devices, dict) or devices.get("device_id") != expected:
-                raise WuwaError(command_hint("当前登录未登记为本插件设备，请重新发送 wt登录 或更新绑定。"))
 
     current = "legacy"
     if info is None or info.active_device_id != "legacy":
@@ -118,10 +131,12 @@ async def recover_device(
         activated = True
     if current == "legacy":
         api.invalidate(token)
-        await api.request(
+        updated = await api.request(
             DEVICES + "/update", payload={"device_id": expected, "device_name": DEVICE_NAME}, token=token, retry=False
         )
+        if not isinstance(updated, dict) or updated.get("device_id") != expected:
+            raise DataError(INVALID)
     info = await api.me(token, fresh=True)
-    if info.active_device_id and info.active_device_id != expected:
+    if str(info.cuid) != cuid or info.is_domestic not in (None, domestic) or info.active_device_id != expected:
         raise DataError(INVALID)
     return info, deadline, activated

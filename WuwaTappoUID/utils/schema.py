@@ -13,7 +13,8 @@ BASE = "https://api-mc-wuwatappo.kurogames-global.com"
 ORIGIN = "http://tauri.localhost"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 WuwaTappo/1.0"
 CODE_OK = (0, 200)
-CODE_TOKEN_INVALID = (10002, 10003, 90002)
+CODE_TOKEN_INVALID = (10002, 10003)
+CODE_DEVICE_SLEEP = (12002, 90003)
 TOKEN_LIFETIME = 7 * 24 * 3600
 TOKEN_RENEW_WINDOW = 2 * 24 * 3600
 TOKEN_RENEW_RETRY = 5 * 60
@@ -46,10 +47,13 @@ class ApiError(WuwaError):
         self.http_status = http_status
         self.path = path
         self.request_id = request_id
+        self.click_sent = False
         messages = {
             10002: "登录鉴权被拒绝（10002）",
             10003: "登录鉴权被拒绝（10003）",
-            90002: "账号已在其他设备登录（90002）",
+            90002: "点击连接被其他客户端替换（90002），请勿同时使用同一登录凭据。",
+            90003: command_hint("当前设备休眠（90003），可发送 wt恢复 激活，其他设备可能进入休眠。"),
+            12009: "设备标识已存在（12009），请检查桌宠登录设备。",
             12001: "桌宠登录设备已达上限，请先在客户端管理登录设备，插件不会自动登出其他设备。",
             12002: command_hint("当前设备休眠（12002），可发送 wt恢复 激活，其他设备可能进入休眠。"),
             12003: command_hint("设备不存在或已退出（12003），请重新发送 wt登录 或更新绑定。"),
@@ -79,7 +83,15 @@ class ApiError(WuwaError):
 
     @property
     def is_auth(self) -> bool:
-        return self.code in CODE_TOKEN_INVALID or (self.code is None and self.http_status in (401, 403))
+        return self.code in CODE_TOKEN_INVALID
+
+    @property
+    def is_ambiguous_auth(self) -> bool:
+        return self.code == 90002 or (self.code is None and self.http_status in (401, 403))
+
+    @property
+    def is_device_sleep(self) -> bool:
+        return self.code in CODE_DEVICE_SLEEP
 
     @property
     def details(self) -> str:
@@ -125,6 +137,10 @@ class AuthenticationError(WuwaError):
     """登录态失效或尚未验证，停止当前操作。"""
 
 
+class DeviceRequired(WuwaError):
+    """补点击需要本人通过插件建立的独立设备会话。"""
+
+
 class ClicksUnavailable(WuwaError):
     """自动补充点击后仍无法开箱，交给用户处理。"""
 
@@ -146,6 +162,9 @@ class Envelope(BaseModel):
 
 
 class LoginData(BaseModel):
+    device_id: str | None = None
+    is_active: Literal[0, 1] | None = None
+    active_device_id: str | None = None
     token: str = Field(min_length=1, repr=False)
     expire_time: int | float | str | None = None
 
@@ -189,6 +208,8 @@ class DesktopCharacter(BaseModel):
 
 
 class UserInfo(BaseModel):
+    device_id: str | None = None
+    is_active: Literal[0, 1] | None = None
     active_device_id: str | None = None
     id: int
     cuid: str | int

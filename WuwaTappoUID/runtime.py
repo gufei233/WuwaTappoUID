@@ -26,6 +26,7 @@ from .utils.resources import Resources
 from .utils.schema import (
     CN_SERVER_ID,
     NET_SERVER_IDS,
+    ApiError,
     DatabaseSchemaError,
     DataError,
     MaintenanceError,
@@ -65,7 +66,12 @@ async def import_sessions() -> None:
     # 先验证全部登录态；任一无效时不写入任何绑定。
     verified: list[Account] = []
     for entry in entries:
-        info = await api.me(entry.token)
+        try:
+            info = await api.me(entry.token)
+        except ApiError as error:
+            if error.is_device_sleep:
+                raise DataError("导入设备休眠，请先在原设备激活。未写入任何绑定，文件已保留。") from None
+            raise
         if str(info.cuid) != entry.cuid:
             raise DataError("导入的登录态与 CUID 不一致；文件已保留。")
         if info.is_domestic is not None and info.is_domestic != entry.domestic:
@@ -82,6 +88,8 @@ async def import_sessions() -> None:
                 cuid=entry.cuid,
                 domestic=entry.domestic,
                 token=entry.token,
+                token_source="manual",
+                device_id=info.device_id or "",
                 info=info.model_dump_json(),
                 verified_at=time.time(),
                 token_expires_at=token_expiry(entry.expire_time),

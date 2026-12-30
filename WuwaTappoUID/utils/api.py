@@ -1,4 +1,4 @@
-"""异步 HTTP 与脚本使用的 Engine.IO v4 点击协议。"""
+"""异步 HTTP 与脚本使用的 Engine.IO v3 点击协议。"""
 
 import asyncio
 import hashlib
@@ -21,6 +21,7 @@ from .devices import DEVICE_NAME, PLATFORM, DeviceIdentity
 from .diagnostics import measure
 from .schema import (
     BASE,
+    CODE_DEVICE_SLEEP,
     CODE_OK,
     CODE_TOKEN_INVALID,
     ORIGIN,
@@ -58,7 +59,9 @@ RESOURCE_TIMEOUT = aiohttp.ClientTimeout(total=20, connect=6, sock_read=10)
 API_RESPONSE_LIMIT = 8_000_000
 UPSTREAM_TRIP_THRESHOLD = 3
 UPSTREAM_COOLDOWN_STEPS = (60, 180, 300)
-EXPECTED_API_CODES = frozenset({10014, 12001, 12002, 12003, 12004, 70004, 70005, 70006, 80013, 80022})
+EXPECTED_API_CODES = frozenset(
+    {10014, 12001, 12002, 12003, 12004, 12005, 12006, 12009, 90002, 90003, 70004, 70005, 70006, 80013, 80022}
+)
 CLICK_INTERVAL = 30
 CLICK_RATE_RETRIES = 3
 _READ_VERSIONS = count(1)
@@ -171,6 +174,31 @@ def parse(model: type[T], data: object) -> T:
             for entry in error.errors(include_input=False, include_context=False, include_url=False)
         )
         raise DataError(f"{model.__name__}响应字段格式已变化：{fields}。") from None
+
+
+async def _check_upgrade(_session, _context, params: aiohttp.TraceRequestEndParams) -> None:
+    """ws_connect 抛出的握手异常不含正文。在同次请求的升级校验前读取业务码。"""
+    response = params.response
+    if response.status not in (401, 403) or params.url.path != "/socket.io/":
+        return
+    try:
+        raw = bytearray()
+        async for chunk in response.content.iter_chunked(4096):
+            raw.extend(chunk)
+            if len(raw) > 16384:
+                return
+        envelope = Envelope.model_validate_json(raw)
+        if envelope.code not in CODE_OK:
+            raise ApiError(
+                envelope.code,
+                http_status=response.status,
+                path="/socket.io:connect",
+                request_id=envelope.request_id or response.headers.get("x-request-id", ""),
+            )
+    except ValidationError:
+        return
+    finally:
+        response.release()
 
 
 class WuwaAPI:
@@ -379,7 +407,10 @@ class WuwaAPI:
             await self.session.close()
         self.stopping = False
         self._closed = False
+        trace = aiohttp.TraceConfig()
+        trace.on_request_end.append(_check_upgrade)
         self.session = aiohttp.ClientSession(
+            trace_configs=[trace],
             headers={"Accept": "application/json", "User-Agent": UA, "Origin": ORIGIN, "Referer": ORIGIN + "/"},
             timeout=API_TIMEOUT,
             cookie_jar=aiohttp.DummyCookieJar(),
@@ -544,7 +575,20 @@ class WuwaAPI:
         try:
             response = await self.fetch(BASE + path, method, payload, token, retry=retry)
         except ApiError as error:
-            if token and error.is_auth:
+            if (
+                token
+                and error.is_ambiguous_auth
+                and path not in ("/api/frontend/user/me", "/api/frontend/user/renew-token")
+            ):
+                try:
+                    await self.me(token, fresh=True)
+                except ApiError as probe:
+                    if probe.is_auth or probe.is_device_sleep:
+                        raise
+                except NetworkError:
+                    # 复核失败不得把不明的业务拒绝变成可自动重试的写请求。
+                    pass
+            if token and (error.is_auth or error.is_device_sleep):
                 self.invalidate(token)
             if error.is_auth or error.code in EXPECTED_API_CODES:
                 logger.debug(f"[WuwaTappoUID] 接口返回预期业务码：{error.details}。")
@@ -557,6 +601,7 @@ class WuwaAPI:
         self, login: SdkLogin, role: RoleInfo | None, channel_id: int | str | None, *, device_key: str = ""
     ) -> LoginData:
         """仅显式网页登录使用真实 KrSDK 凭据；认证请求不自动重发。"""
+        expected = await self.device.for_account(device_key or login.cuid)
         payload = {
             "cuid": login.cuid,
             "puid": login.sdk_openid,
@@ -565,7 +610,7 @@ class WuwaAPI:
             "cname": login.username,
             "accessToken": login.token,
             "source": "sdk",
-            "device_id": await self.device.for_account(device_key or login.cuid),
+            "device_id": expected,
             "device_name": DEVICE_NAME,
             "platform": PLATFORM,
             "playerId": int(role.playerId) if role is not None else 0,
@@ -573,6 +618,8 @@ class WuwaAPI:
             "is_domestic": 1,
         }
         result = parse(LoginData, await self.request("/api/auth/login", payload=payload, retry=False))
+        if result.device_id and result.device_id not in (expected, "legacy"):
+            raise DataError("登录返回的设备与插件设备不一致，未更新绑定。")
         self.remember_account(result.token, login.cuid)
         return result
 
@@ -610,6 +657,8 @@ class WuwaAPI:
         if not fresh and cache is not None and cache.active and key in cache.users:
             return cache.users[key]
         info = parse(UserInfo, await self.request("/api/frontend/user/me", "GET", token=token))
+        if info.is_active == 0:
+            raise ApiError(12002, path="/api/frontend/user/me")
         self.remember_account(token, str(info.cuid))
         self._socket_rooms[key[0]] = str(info.room_no or info.id)
         if cache is not None and cache.active and key == self._read_key(token):
@@ -708,10 +757,18 @@ class WuwaAPI:
                 try:
                     async with self.account_request(token, clicks=True, expires_at=expires_at):
                         code = await self._set_clicks_once(token, total, expires_at)
-                    if code in (80013, 12002):
+                    if code in (80013, 90002, *CODE_DEVICE_SLEEP):
                         raise ApiError(code, path="/socket.io:cr")
                     return code
                 except ApiError as error:
+                    if error.is_ambiguous_auth:
+                        try:
+                            await self.me(token, fresh=True)
+                        except ApiError as probe:
+                            probe.click_sent = error.click_sent
+                            raise
+                        except NetworkError:
+                            raise error from None
                     if error.code != 80013 or rate_retries >= CLICK_RATE_RETRIES:
                         raise
                     rate_retries += 1
@@ -732,7 +789,7 @@ class WuwaAPI:
                 async with self.client().ws_connect(
                     BASE.replace("https://", "wss://") + "/socket.io/",
                     params={
-                        "EIO": "4",
+                        "EIO": "3",
                         "transport": "websocket",
                         "token": token,
                         "rm": self._socket_rooms[self._read_key(token)[0]],
@@ -740,8 +797,20 @@ class WuwaAPI:
                     origin=ORIGIN,
                 ) as ws:
                     self._record_upstream_success()
-                    sent_connect = sent_clicks = False
-                    async for frame in ws:
+                    opened = sent_clicks = False
+                    interval = ping_at = float("inf")
+                    while not ws.closed:
+                        if time.monotonic() >= ping_at:
+                            await ws.send_str("2")
+                            ping_at = time.monotonic() + interval
+                        try:
+                            frame = await ws.receive(
+                                timeout=None if not opened else max(0.01, ping_at - time.monotonic())
+                            )
+                        except TimeoutError:
+                            if time.monotonic() < ping_at:
+                                raise
+                            continue
                         if frame.type == aiohttp.WSMsgType.ERROR:
                             raise NetworkError("点击连接中断，需重新查询实际点击数。")
                         if frame.type != aiohttp.WSMsgType.TEXT:
@@ -749,10 +818,15 @@ class WuwaAPI:
                         message = frame.data
                         if message == "2":
                             await ws.send_str("3")
-                        elif message.startswith("0") and not sent_connect:
-                            await ws.send_str("40")
-                            sent_connect = True
-                        elif message.startswith("40") and not sent_clicks:
+                        elif message.startswith("0") and not opened:
+                            hello = JSON.validate_json(message[1:])
+                            ms = hello.get("pingInterval") if isinstance(hello, dict) else None
+                            if not isinstance(ms, int) or ms <= 0:
+                                raise DataError("点击连接握手缺少心跳间隔。")
+                            interval = ms / 1000
+                            ping_at = time.monotonic() + interval
+                            opened = True
+                        elif opened and message.startswith("40") and not sent_clicks:
                             if expires_at is not None and time.time() >= expires_at:
                                 raise Expired
                             if self.stopping:
@@ -769,7 +843,9 @@ class WuwaAPI:
                                 body = event[1]
                                 fd_code = body.get("c") if isinstance(body, dict) else None
                                 if isinstance(fd_code, int) and not isinstance(fd_code, bool):
-                                    raise ApiError(fd_code, path="/socket.io:fd")
+                                    error = ApiError(fd_code, path="/socket.io:fd")
+                                    error.click_sent = sent_clicks
+                                    raise error
                         elif message.startswith("43") and sent_clicks:
                             # 部分服务端在 43 后携带 ACK id，正文从 [ 或 { 开始。
                             starts = [i for i in (message.find("["), message.find("{")) if i >= 0]
@@ -792,6 +868,11 @@ class WuwaAPI:
                             if code in CODE_TOKEN_INVALID:
                                 raise ApiError(code, path="/socket.io:cr")
                             return code
+        except ApiError as error:
+            if error.path == "/socket.io:connect":
+                self._record_upstream_success()
+                logger.debug(f"[WuwaTappoUID] 点击握手被拒：{error.details}")
+            raise
         except aiohttp.WSServerHandshakeError as error:
             request_id = error.headers.get("x-request-id", "") if error.headers is not None else ""
             if error.status == 601:

@@ -20,6 +20,7 @@ from ..utils.api import with_read_cache
 from ..utils.backpack import BagFilter
 from ..utils.buttons import query_buttons
 from ..utils.command_text import command_hint
+from ..utils.devices import activation_note
 from ..utils.diagnostics import log_exception
 from ..utils.help_card import help_text, render_bytes
 from ..utils.lifecycle import tracked
@@ -43,7 +44,7 @@ SERVICE_COMMANDS = (
     ("WuwaTappo合成", 6, ("合成",)),
     ("WuwaTappo兑换", 6, ("兑换",)),
     ("WuwaTappo次数", 6, ("次数", "增加次数")),
-    ("WuwaTappo宝箱任务", 6, ("宝箱", "暂停", "恢复", "定时恢复", "停止")),
+    ("WuwaTappo宝箱任务", 6, ("宝箱", "暂停", "恢复", "定时恢复", "自动激活", "关闭自动激活", "停止")),
     ("WuwaTappo开箱统计", 6, ("开箱统计",)),
     ("WuwaTappo通知订阅", 6, ("订阅", "取消订阅")),
     ("WuwaTappo资源更新", 6, ("更新资源",)),
@@ -92,7 +93,11 @@ _help_images = HelpImageCache()
 @with_read_cache
 async def execute_command(bot: Bot, event: Event) -> None:
     async with AsyncExitStack() as request_scope:
-        await _execute_command(bot, event, request_scope)
+        marker = activation_note.set("")
+        try:
+            await _execute_command(bot, event, request_scope)
+        finally:
+            activation_note.reset(marker)
 
 
 async def _execute_command(bot: Bot, event: Event, request_scope: AsyncExitStack) -> None:
@@ -170,6 +175,8 @@ async def _execute_command(bot: Bot, event: Event, request_scope: AsyncExitStack
                 replies = await service.atlas(event, BagFilter.parse(argument, atlas=True))
             elif command == "订阅":
                 replies = [await service.subscribe(event, True, SubscriptionOptions.parse(argument))]
+            elif command == "定时恢复":
+                replies = [await nightly.configure(service, event, argument)]
             elif argument:
                 raise WuwaError(command_hint("这条命令不需要参数，可发送 wt帮助 查看用法。"))
             elif command == "查看":
@@ -184,8 +191,8 @@ async def _execute_command(bot: Bot, event: Event, request_scope: AsyncExitStack
                 replies = await service.start_or_renew(event)
             elif command == "暂停":
                 replies = [await service.pause(event)]
-            elif command == "定时恢复":
-                replies = [await nightly.configure(service, event, argument)]
+            elif command in ("自动激活", "关闭自动激活"):
+                replies = [await nightly.configure(service, event, "", immediate=command == "自动激活")]
             elif command == "恢复":
                 replies = [await service.recover(event)]
             elif command == "停止":
@@ -232,6 +239,8 @@ async def _execute_command(bot: Bot, event: Event, request_scope: AsyncExitStack
     except Exception as error:
         log_exception("[WuwaTappoUID] 命令出现意外错误", error)
         replies = [f"命令异常（{type(error).__name__}），已记录；请检查实际状态后再操作。"]
+    if activation_note.get():
+        replies.append(activation_note.get())
     segments = [
         MessageSegment.image(reply) if isinstance(reply, bytes) else MessageSegment.text(reply) for reply in replies
     ]

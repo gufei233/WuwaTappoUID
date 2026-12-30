@@ -13,6 +13,7 @@ PAUSE_REASONS = {
     "manual": "手动暂停",
     "auth": "登录态失效",
     "device": "设备休眠",
+    "conflict": "连接冲突",
     "clicks": "点击不足",
     "failure": "连续失败",
     "route": "通知路由失效",
