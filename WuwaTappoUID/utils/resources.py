@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import ParamSpec, TypeVar
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from gsuid_core.logger import logger
@@ -379,7 +380,13 @@ class Resources:
         return f"{action}失败：{reason}。保留已有缓存。"
 
     def _image_url(self, relative: str) -> str:
-        return f"{self.assets_host.rstrip('/')}/{relative.lstrip('/')}"
+        # 清单部分新条目的 body1/head2 会带测试域绝对地址；统一归一化到当前资源站域名。
+        value = relative.strip()
+        if value.startswith(("http://", "https://")):
+            parsed = urlsplit(value)
+            path = parsed.path.lstrip("/")
+            value = f"{path}?{parsed.query}" if parsed.query else path
+        return f"{self.assets_host.rstrip('/')}/{value.lstrip('/')}"
 
     def _raw_path(self, url: str) -> Path:
         # 清单 URL 带版本参数；地址或版本变化就对应新文件，未变化的图片直接复用。

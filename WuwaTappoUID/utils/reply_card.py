@@ -5,6 +5,7 @@ import math
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from functools import cache
 
 from PIL import Image, ImageDraw, ImageFilter
 
@@ -359,8 +360,9 @@ def _draw_arc_gradient(
         draw.ellipse((px - cap, py - cap, px + cap, py + cap), fill=col)
 
 
+@cache
 def _render_chibi_paw_thumb(diameter: float, sleeping: bool) -> tuple[Image.Image, int]:
-    """圆润肉球小手手滑块（4 倍超采样）。"""
+    """圆润肉球小手手滑块（4 倍超采样，按尺寸与休眠态缓存）。"""
     ss = 4
     d_1x = round(diameter * SCALE)
     d = d_1x * ss
@@ -392,8 +394,9 @@ def _render_chibi_paw_thumb(diameter: float, sleeping: bool) -> tuple[Image.Imag
     return _drop_shadow_rgba(out, 1.8 * SCALE, (118, 78, 52), 58, 2.2 * SCALE)
 
 
+@cache
 def _render_chest_thumb(diameter: float, ready: bool, sleeping: bool) -> tuple[Image.Image, int]:
-    """4 倍超采样绝对居中的官方迷你宝箱圆徽滑块。"""
+    """4 倍超采样绝对居中的官方迷你宝箱圆徽滑块（按状态缓存）。"""
     ss = 4
     d_1x = round(diameter * SCALE)
     d = d_1x * ss
@@ -431,6 +434,52 @@ def _render_chest_thumb(diameter: float, ready: bool, sleeping: bool) -> tuple[I
     return _drop_shadow_rgba(coin.resize((d_1x, d_1x), Image.LANCZOS), 1.8 * SCALE, (124, 82, 52), 58, 2.2 * SCALE)
 
 
+@cache
+def _orbital_track_layer(arc_r: float, sleeping: bool) -> tuple[Image.Image, int, int, int, int]:
+    """预渲染并缓存三条同心空轨道与阴影底图（2 倍超采样 + 1x 模糊，避免每次重复重绘）。"""
+    ss = 2
+    span = arc_r + 30
+    half_w = math.ceil(span)
+    half_h = math.ceil(arc_r * math.sin(math.radians(52.0)) + 30)
+    out_w = max(1, round(half_w * 2 * SCALE))
+    out_h = max(1, round(half_h * 2 * SCALE))
+    pw, ph = out_w * ss, out_h * ss
+    lcx_1x, lcy_1x = out_w / 2.0, out_h / 2.0
+    lcx, lcy = lcx_1x * ss, lcy_1x * ss
+    lr_1x = arc_r * SCALE
+    lr = lr_1x * ss
+    rim_1x = 15.5 * SCALE
+    rim_thick = rim_1x * ss
+    thickness = 11.5 * SCALE * ss
+
+    base_1x = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
+    # 1x 软阴影（相比 4x 模糊快 16 倍且边缘一致柔和）
+    sh_mask = Image.new("L", (out_w, out_h), 0)
+    sd = ImageDraw.Draw(sh_mask)
+    r_sh = rim_1x / 2.0
+    for deg_a, deg_b, cnt in ((130.0, 230.0, 72), (-50.0, -8.0, 44), (8.0, 50.0, 44)):
+        for i in range(cnt):
+            t = i / (cnt - 1)
+            angle = math.radians(deg_a + (deg_b - deg_a) * t)
+            px = lcx_1x + lr_1x * math.cos(angle)
+            py = lcy_1x + lr_1x * math.sin(angle) + 2.0 * SCALE
+            sd.ellipse((px - r_sh, py - r_sh, px + r_sh, py + r_sh), fill=255)
+    sh_mask = sh_mask.filter(ImageFilter.GaussianBlur(2.4 * SCALE)).point(lambda v: v * 34 // 255)
+    sh_layer = Image.new("RGBA", (out_w, out_h), (138, 92, 62, 0))
+    sh_layer.putalpha(sh_mask)
+    base_1x.alpha_composite(sh_layer)
+
+    # 2x 超采样平滑轨道底槽
+    patch = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
+    rim_col = (212, 208, 202) if sleeping else ARC_TRACK_RIM
+    bg_col = ARC_SLEEP_TRACK if sleeping else ARC_TRACK_BG
+    for deg_a, deg_b, steps in ((130.0, 230.0, 100), (-50.0, -8.0, 64), (8.0, 50.0, 64)):
+        _draw_arc_gradient(patch, lcx, lcy, lr, deg_a, deg_b, rim_thick, rim_col, rim_col, steps=steps)
+        _draw_arc_gradient(patch, lcx, lcy, lr, deg_a, deg_b, thickness, bg_col, bg_col, steps=steps)
+    base_1x.alpha_composite(patch.resize((out_w, out_h), Image.LANCZOS))
+    return base_1x, out_w, out_h, half_w, half_h
+
+
 def _format_click_pct(remaining: int, total: int, ratio: float) -> str:
     if total <= 0:
         return "0%"
@@ -453,58 +502,37 @@ def _draw_orbital_gauges(
     now: float,
     sleeping: bool,
 ) -> None:
-    """左点击余额弧（小手手滑块）+ 右双宝箱充能弧（居中宝箱滑块），单图层同心 4 倍超采样。"""
-    ss = 4
-    thickness = 11.5 * SCALE * ss
-    rim_thick = 15.5 * SCALE * ss
+    """左点击余额弧（小手手滑块）+ 右双宝箱充能弧（居中宝箱滑块），复用缓存底轨 + 2x 超采样填充。"""
+    track_base, out_w, out_h, _, _ = _orbital_track_layer(arc_r, sleeping)
+    ox_phys = s(stage_cx) - out_w // 2
+    oy_phys = s(stage_cy) - out_h // 2
+    canvas.alpha_composite(track_base, (ox_phys, oy_phys))
 
-    span = arc_r + 30
-    x0_l = math.floor(stage_cx - span)
-    x1_l = math.ceil(stage_cx + span)
-    y0_l = math.floor(stage_cy - arc_r * math.sin(math.radians(52.0)) - 30)
-    y1_l = math.ceil(stage_cy + arc_r * math.sin(math.radians(52.0)) + 30)
-
-    out_w = max(1, round((x1_l - x0_l) * SCALE))
-    out_h = max(1, round((y1_l - y0_l) * SCALE))
+    ss = 2
     pw, ph = out_w * ss, out_h * ss
-    ox_phys, oy_phys = round(x0_l * SCALE), round(y0_l * SCALE)
-    lcx = (stage_cx * SCALE - ox_phys) * ss
-    lcy = (stage_cy * SCALE - oy_phys) * ss
-    lr = arc_r * SCALE * ss
+    lcx_1x, lcy_1x = out_w / 2.0, out_h / 2.0
+    lcx, lcy = lcx_1x * ss, lcy_1x * ss
+    lr_1x = arc_r * SCALE
+    lr = lr_1x * ss
+    thick_1x = 11.5 * SCALE
+    thickness = thick_1x * ss
+
+    def composite_glow(deg_a: float, deg_b: float, color: RGB, alpha: int, radius_scale: float) -> None:
+        gm = Image.new("L", (out_w, out_h), 0)
+        gd = ImageDraw.Draw(gm)
+        gr = (thick_1x * radius_scale) / 2.0
+        for i in range(60):
+            t = i / 59
+            angle = math.radians(deg_a + (deg_b - deg_a) * t)
+            px = lcx_1x + lr_1x * math.cos(angle)
+            py = lcy_1x + lr_1x * math.sin(angle)
+            gd.ellipse((px - gr, py - gr, px + gr, py + gr), fill=255)
+        gm = gm.filter(ImageFilter.GaussianBlur(3.5 * SCALE)).point(lambda v: v * alpha // 255)
+        gl = Image.new("RGBA", (out_w, out_h), color + (0,))
+        gl.putalpha(gm)
+        canvas.alpha_composite(gl, (ox_phys, oy_phys))
 
     patch = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
-    rim_col = (212, 208, 202) if sleeping else ARC_TRACK_RIM
-    bg_col = ARC_SLEEP_TRACK if sleeping else ARC_TRACK_BG
-
-    def add_shadow(deg_a: float, deg_b: float) -> None:
-        sh_mask = Image.new("L", (pw, ph), 0)
-        sd = ImageDraw.Draw(sh_mask)
-        r_sh = rim_thick / 2.0
-        for i in range(140):
-            t = i / 139
-            angle = math.radians(deg_a + (deg_b - deg_a) * t)
-            px = lcx + lr * math.cos(angle)
-            py = lcy + lr * math.sin(angle) + 2.0 * SCALE * ss
-            sd.ellipse((px - r_sh, py - r_sh, px + r_sh, py + r_sh), fill=255)
-        sh_mask = sh_mask.filter(ImageFilter.GaussianBlur(2.4 * SCALE * ss)).point(lambda v: v * 34 // 255)
-        sh_layer = Image.new("RGBA", (pw, ph), (138, 92, 62, 0))
-        sh_layer.putalpha(sh_mask)
-        patch.alpha_composite(sh_layer)
-
-    def add_glow(deg_a: float, deg_b: float, color: RGB, alpha: int, radius_scale: float) -> None:
-        gm = Image.new("L", (pw, ph), 0)
-        gd = ImageDraw.Draw(gm)
-        gr = (thickness * radius_scale) / 2.0
-        for i in range(120):
-            t = i / 119
-            angle = math.radians(deg_a + (deg_b - deg_a) * t)
-            px = lcx + lr * math.cos(angle)
-            py = lcy + lr * math.sin(angle)
-            gd.ellipse((px - gr, py - gr, px + gr, py + gr), fill=255)
-        gm = gm.filter(ImageFilter.GaussianBlur(3.5 * SCALE * ss)).point(lambda v: v * alpha // 255)
-        gl = Image.new("RGBA", (pw, ph), color + (0,))
-        gl.putalpha(gm)
-        patch.alpha_composite(gl)
 
     # 左侧：点击余额弧（+130° 自下而上到 +230°）
     l_deg_bot, l_deg_top = 130.0, 230.0
@@ -513,17 +541,16 @@ def _draw_orbital_gauges(
     click_ratio = min(1.0, rem_clicks / total_clicks) if total_clicks > 0 else 0.0
     paw_deg = l_deg_bot + (l_deg_top - l_deg_bot) * click_ratio
 
-    add_shadow(l_deg_bot, l_deg_top)
-    _draw_arc_gradient(patch, lcx, lcy, lr, l_deg_bot, l_deg_top, rim_thick, rim_col, rim_col, steps=220)
-    _draw_arc_gradient(patch, lcx, lcy, lr, l_deg_bot, l_deg_top, thickness, bg_col, bg_col, steps=220)
     if click_ratio > 0:
         if sleeping:
             cc0, cc1 = ARC_SLEEP_FILL, (156, 152, 148)
         else:
             cc0, cc1 = CLICK_ARC_START, CLICK_ARC_END
             if click_ratio >= 0.85:
-                add_glow(l_deg_bot, paw_deg, CLICK_ARC_GLOW, 85, 1.12)
-        _draw_arc_gradient(patch, lcx, lcy, lr, l_deg_bot, paw_deg, thickness * 0.94, cc0, cc1, steps=220)
+                composite_glow(l_deg_bot, paw_deg, CLICK_ARC_GLOW, 85, 1.12)
+        _draw_arc_gradient(
+            patch, lcx, lcy, lr, l_deg_bot, paw_deg, thickness * 0.94, cc0, cc1, steps=max(24, round(100 * click_ratio))
+        )
 
     # 右侧：上弧右箱（-50°..-8°）、下弧左箱（+8°..+50°）
     chest_specs = (
@@ -537,18 +564,17 @@ def _draw_orbital_gauges(
         progress = 1.0 if ready else min(0.99, max(0.0, 1.0 - rem / CHEST_COOLDOWN))
         f_end = deg_b - (deg_b - deg_a) * progress
 
-        add_shadow(deg_a, deg_b)
-        _draw_arc_gradient(patch, lcx, lcy, lr, deg_a, deg_b, rim_thick, rim_col, rim_col, steps=180)
-        _draw_arc_gradient(patch, lcx, lcy, lr, deg_a, deg_b, thickness, bg_col, bg_col, steps=180)
         if progress > 0:
             if sleeping:
                 c0, c1 = ARC_SLEEP_FILL, (156, 152, 148)
             elif ready:
                 c0, c1 = ARC_READY_START, ARC_READY_END
-                add_glow(deg_b, f_end, ARC_READY_GLOW, 108, 1.15)
+                composite_glow(deg_b, f_end, ARC_READY_GLOW, 108, 1.15)
             else:
                 c0, c1 = ARC_COOL_START, ARC_COOL_END
-            _draw_arc_gradient(patch, lcx, lcy, lr, deg_b, f_end, thickness * 0.94, c0, c1, steps=200)
+            _draw_arc_gradient(
+                patch, lcx, lcy, lr, deg_b, f_end, thickness * 0.94, c0, c1, steps=max(16, round(68 * progress))
+            )
         chest_thumbs.append((side_label, avail_at, rem, ready, deg_a, deg_b, f_end))
 
     canvas.alpha_composite(patch.resize((out_w, out_h), Image.LANCZOS), (ox_phys, oy_phys))
@@ -670,6 +696,40 @@ def _session_pill_palette(session_label: str, sleeping: bool) -> tuple[RGB, RGB,
     return GREEN, PALE_GREEN, GREEN
 
 
+@cache
+def _emote_orb_assets(
+    diameter: float,
+) -> tuple[Image.Image, Image.Image, Image.Image, Image.Image, Image.Image, int]:
+    """预渲染并缓存表情珍珠圆珠的底壳、阴影、内裁切蒙版、零蒙版与高光层。"""
+    d_px = s(diameter)
+    ss = 2
+    orb = Image.new("RGBA", (d_px * ss, d_px * ss), (0, 0, 0, 0))
+    od = ImageDraw.Draw(orb)
+    od.ellipse((0, 0, d_px * ss - 1, d_px * ss - 1), fill=(238, 216, 188, 255))
+    bdr = max(2, round(2.2 * SCALE * ss))
+    od.ellipse((bdr, bdr, d_px * ss - 1 - bdr, d_px * ss - 1 - bdr), fill=(255, 251, 243, 255))
+    orb_base = orb.resize((d_px, d_px), Image.LANCZOS)
+    orb_base.alpha_composite(asset("emote_dot_before.webp").resize((d_px, d_px), Image.LANCZOS))
+
+    clip_m = Image.new("L", (d_px * ss, d_px * ss), 0)
+    ImageDraw.Draw(clip_m).ellipse((bdr, bdr, d_px * ss - 1 - bdr, d_px * ss - 1 - bdr), fill=255)
+    clip_1x = clip_m.resize((d_px, d_px), Image.LANCZOS)
+    after = _scale_alpha(asset("emote_dot_after.webp").resize((d_px, d_px), Image.LANCZOS), 0.85)
+    empty = Image.new("L", (d_px, d_px), 0)
+
+    # 阴影仅由固定圆轮廓决定，预先缓存免去每颗表情珠重复高斯模糊。
+    blur = 4.2 * SCALE
+    dy = 3.0 * SCALE
+    pad = max(4, math.ceil(blur * 2.5 + abs(dy)))
+    sh_size = (d_px + pad * 2, d_px + pad * 2)
+    sh_mask = Image.new("L", sh_size, 0)
+    sh_mask.paste(orb_base.getchannel("A"), (pad, pad + round(dy)))
+    sh_mask = sh_mask.filter(ImageFilter.GaussianBlur(blur)).point(lambda v: v * 46 // 255)
+    sh_canvas = Image.new("RGBA", sh_size, (142, 96, 66, 0))
+    sh_canvas.putalpha(sh_mask)
+    return orb_base, clip_1x, empty, after, sh_canvas, pad
+
+
 def _draw_emote_orb(
     canvas: Image.Image,
     draw: ImageDraw.ImageDraw,
@@ -679,20 +739,9 @@ def _draw_emote_orb(
     emote_bytes: bytes | None,
     label: str,
 ) -> None:
-    d_px = s(diameter)
-    ss = 4
-    orb = Image.new("RGBA", (d_px * ss, d_px * ss), (0, 0, 0, 0))
-    od = ImageDraw.Draw(orb)
-    od.ellipse((0, 0, d_px * ss - 1, d_px * ss - 1), fill=(238, 216, 188, 255))
-    bdr = max(2, round(2.2 * SCALE * ss))
-    od.ellipse((bdr, bdr, d_px * ss - 1 - bdr, d_px * ss - 1 - bdr), fill=(255, 251, 243, 255))
-    orb_1x = orb.resize((d_px, d_px), Image.LANCZOS)
-
-    clip_m = Image.new("L", (d_px * ss, d_px * ss), 0)
-    ImageDraw.Draw(clip_m).ellipse((bdr, bdr, d_px * ss - 1 - bdr, d_px * ss - 1 - bdr), fill=255)
-    clip_1x = clip_m.resize((d_px, d_px), Image.LANCZOS)
-
-    orb_1x.alpha_composite(asset("emote_dot_before.webp").resize((d_px, d_px), Image.LANCZOS))
+    orb_base, clip_1x, empty, after, sh_layer, op = _emote_orb_assets(diameter)
+    d_px = orb_base.width
+    orb_1x = orb_base.copy()
 
     drawn = False
     if emote_bytes is not None:
@@ -706,15 +755,16 @@ def _draw_emote_orb(
                 resized = cropped.resize((ew, eh), Image.LANCZOS)
                 layer = Image.new("RGBA", (d_px, d_px), (0, 0, 0, 0))
                 layer.alpha_composite(resized, ((d_px - ew) // 2, (d_px - eh) // 2 - round(d_px * 0.03)))
-                layer.putalpha(Image.composite(layer.getchannel("A"), Image.new("L", (d_px, d_px), 0), clip_1x))
+                layer.putalpha(Image.composite(layer.getchannel("A"), empty, clip_1x))
                 orb_1x.alpha_composite(layer)
                 drawn = True
         except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
             drawn = False
 
-    orb_1x.alpha_composite(_scale_alpha(asset("emote_dot_after.webp").resize((d_px, d_px), Image.LANCZOS), 0.85))
-    orb_sh, op = _drop_shadow_rgba(orb_1x, 3.0 * SCALE, (142, 96, 66), 46, 4.2 * SCALE)
-    canvas.alpha_composite(orb_sh, (s(cx) - d_px // 2 - op, s(cy) - d_px // 2 - op))
+    orb_1x.alpha_composite(after)
+    px, py = s(cx) - d_px // 2, s(cy) - d_px // 2
+    canvas.alpha_composite(sh_layer, (px - op, py - op))
+    canvas.alpha_composite(orb_1x, (px, py))
 
     if not drawn:
         text(draw, cx, cy - 9, "表情", 13, SOFT, line=18, align="center")
@@ -799,35 +849,18 @@ def _draw_adaptive_emotes(
         _draw_emote_orb(canvas, draw, ox, oy, diam, ebytes, elabel)
 
 
-def render_account(
-    profile: Header,
-    info: UserInfo,
-    cuid: str,
-    task: TaskSnapshot | None,
-    subscription_text: str,
-    pet: PetShowcase,
-    session_label: str = "机器人设备",
-    recovery_sub: str = "",
-    sleeping: bool = False,
-) -> bytes:
-    now = time.time()
+@cache
+def _account_static_backdrop(sleeping: bool) -> tuple[Image.Image, float, float, float, float]:
+    """预渲染并缓存账号名片静态底图（格子底纹、手账底卡、左侧光环圆拱底座与点状分割线）。"""
     width, height = 980, 584
     canvas = Image.new("RGBA", (s(width), s(height)), BG + (255,))
-
     gingham = asset("card_gingham.webp")
     ratio = max(s(width) / gingham.width, s(height) / gingham.height)
     bg_grid = gingham.resize((math.ceil(gingham.width * ratio), math.ceil(gingham.height * ratio)), Image.LANCZOS)
     canvas.alpha_composite(_scale_alpha(bg_grid.crop((0, 0, s(width), s(height))), 0.42), (0, 0))
     background(canvas, width)
-    draw = ImageDraw.Draw(canvas)
 
-    # 顶栏：左侧原生 Logo + 居中「账号信息」标题胶囊与渐隐线 + 右侧原样式账号信息
-    header(canvas, draw, profile, width, "账号信息", compact=True)
-
-    # 手账主卡
     cx, cy, cw, ch = _draw_scrapbook_shell(canvas, 24, 90, 932, 440)
-
-    # 左侧桌宠主视觉（同心圆拱 + 环绕仪表盘）
     stage_cx, stage_cy = cx + 266, cy + 216
     if not sleeping:
         rays = asset("rays_epic.webp").resize((s(320), s(320)), Image.LANCZOS)
@@ -861,6 +894,36 @@ def render_account(
             _scale_alpha(stars.resize((s(st_w), s(st_h)), Image.LANCZOS), 0.68),
             (s(stage_cx - st_w / 2), s(stage_cy - st_h / 2 - 12)),
         )
+
+    draw = ImageDraw.Draw(canvas)
+    div_x = cx + 506
+    for dy in range(int(cy + 54), int(cy + ch - 26), 10):
+        draw.ellipse((s(div_x - 1.2), s(dy), s(div_x + 1.2), s(dy + 2.4)), fill=(228, 198, 162))
+    return canvas, cx, cy, cw, ch
+
+
+def render_account(
+    profile: Header,
+    info: UserInfo,
+    cuid: str,
+    task: TaskSnapshot | None,
+    subscription_text: str,
+    pet: PetShowcase,
+    session_label: str = "机器人设备",
+    recovery_sub: str = "",
+    sleeping: bool = False,
+) -> bytes:
+    now = time.time()
+    width, height = 980, 584
+    backdrop, cx, cy, cw, ch = _account_static_backdrop(sleeping)
+    canvas = backdrop.copy()
+    draw = ImageDraw.Draw(canvas)
+
+    # 顶栏：左侧原生 Logo + 居中「账号信息」标题胶囊与渐隐线 + 右侧原样式账号信息
+    header(canvas, draw, profile, width, "账号信息", compact=True)
+
+    stage_cx, stage_cy = cx + 266, cy + 216
+    dome_r = 128.0
 
     # 桌宠分层合成：head1/head2 -> body1 -> accessory
     k = 1.44
@@ -924,11 +987,6 @@ def render_account(
     cw_c, ch_c = s(17), round(s(17) * crown.height / crown.width)
     canvas.alpha_composite(crown.resize((cw_c, ch_c), Image.LANCZOS), (s(tx0 + 13), s(tag_y0 + 7)))
     text(draw, tx0 + 36, tag_y0 + 5, outfit_text, 14, BROWN, line=22, limit=tw_out - 48)
-
-    # 垂直点状分割线
-    div_x = cx + 506
-    for dy in range(int(cy + 54), int(cy + ch - 26), 10):
-        draw.ellipse((s(div_x - 1.2), s(dy), s(div_x + 1.2), s(dy + 2.4)), fill=(228, 198, 162))
 
     # 右侧：账号与设备胶囊 -> 自动开箱 -> 自适应快捷表情
     rx = cx + 524
