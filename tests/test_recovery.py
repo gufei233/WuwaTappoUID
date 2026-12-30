@@ -163,7 +163,7 @@ class ScheduleTests(unittest.IsolatedAsyncioTestCase):
             account_lock=lambda _: account_lock,
             closing=False,
             database_ready=True,
-            _recover_locked=AsyncMock(),
+            _recover_locked=AsyncMock(return_value=""),
             wake_notices=Mock(),
         )
         identity = SimpleNamespace(identity=lambda *_: "owner")

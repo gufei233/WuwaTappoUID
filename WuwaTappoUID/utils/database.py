@@ -165,11 +165,15 @@ class Account(SQLModel, table=True):
     def can_recover(self, owner_id: str) -> bool:
         return bool(
             self.domestic == 1
+            and self.token_source != "manual"
             and self.sdk_owner_id == owner_id
             and self.sdk_token
             and self.sdk_openid
             and self.sdk_username
         )
+
+    def can_migrate(self, owner_id: str) -> bool:
+        return not self.plugin_device and self.can_recover(owner_id)
 
 
 class Binding(SQLModel, table=True):
@@ -448,12 +452,28 @@ def _migrate_account_owners(connection: Connection) -> int:
         )
     )
     owners: dict[str, list] = {}
+    orphans: list[tuple[str, str]] = []
     for row in rows:
-        if not row.user_id or identity(row.platform, row.user_id) != row.owner_id:
-            raise DatabaseSchemaError("桌宠旧绑定缺少有效的用户和平台信息，无法确认账号归属。")
+        if not row.user_id or not row.platform or identity(row.platform, row.user_id) != row.owner_id:
+            orphans.append((row.id, row.owner_id))
+            continue
         owners.setdefault(row.id, []).append(row)
+    # 先按原归属隔离无主任务。混有孤立关联的旧账号不能按单用户继承共享 token。
+    orphan_accounts = {key for key, _ in orphans}
+    if orphans:
+        logger.warning(f"[WuwaTappoUID] 旧库有 {len(orphans)} 条无有效用户的关联，已隔离，保留历史记录。")
+        task = tables["wt_chest_task"]
+        for key, owner in orphans:
+            connection.execute(links.delete().where(links.c.account_id == key, links.c.owner_id == owner))
+            connection.execute(
+                task.update()
+                .where(task.c.account_id == key, task.c.owner_id == owner, task.c.status.in_(("active", "paused")))
+                .values(status="stopped", recovery_pending=False, paused_at=None)
+            )
+            if key not in owners:
+                connection.execute(accounts.update().where(accounts.c.id == key).values(token_state="expired"))
     for old_id, users in owners.items():
-        if len(users) == 1:
+        if len(users) == 1 and old_id not in orphan_accounts:
             user = users[0]
             connection.execute(
                 accounts.update().where(accounts.c.id == old_id).values(user_id=user.user_id, bot_id=user.platform)

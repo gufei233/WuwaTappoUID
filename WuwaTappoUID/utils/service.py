@@ -559,10 +559,18 @@ class Service:
         else:
             await Store.save(task)
 
+    @staticmethod
+    def _device_hint(account: Account) -> str:
+        if account.can_migrate(identity(account.bot_id, account.user_id)):
+            return command_hint("请发送 wt恢复 将旧登录升级为机器人独立设备，电脑端可能进入休眠。")
+        if not account.domestic:
+            return "海外导入会话请在原设备激活或补足点击后再恢复。"
+        return command_hint(EXTERNAL)
+
     async def _activate_session(self, account: Account) -> UserInfo:
         """已持有账号锁。只切换当前插件会话，不触碰外部设备，也不重新交换 token。"""
         if not account.plugin_device:
-            raise WuwaError(command_hint(EXTERNAL))
+            raise WuwaError(self._device_hint(account))
         try:
             info, deadline, activated = await recover_device(
                 self.api,
@@ -1150,7 +1158,7 @@ class Service:
                     if not error.is_device_sleep:
                         raise
                     rule = await Store.recovery_rule(binding.id, account.id)
-                    detail = str(error) if account.plugin_device else command_hint(EXTERNAL)
+                    detail = str(error) if account.plugin_device else self._device_hint(account)
                     return [f"{account.session_label} · {rule.label if rule else '手动恢复'}\n{detail}"]
                 task = await Store.task(account.id)
         self.wake_notices()
@@ -1302,9 +1310,7 @@ class Service:
     ) -> tuple[UserInfo, int, str]:
         before = current_info if current_info is not None else await self._local_or_refresh(account)
         if not account.plugin_device:
-            if not account.domestic:
-                raise DeviceRequired("海外导入会话无法自动补点击，请在原设备补足后恢复。")
-            raise DeviceRequired(command_hint("补充点击需要插件独立设备，请先发送 wt登录。"))
+            raise DeviceRequired(self._device_hint(account))
         self.check_deadline(task)
         if self.closing:
             if task is not None:
@@ -1514,6 +1520,7 @@ class Service:
 
     async def start_or_renew(self, event: Event) -> list[str | bytes]:
         hours = chest_task_hours()
+        recover_now = False
         async with self.user_lock(identity(event.bot_id, event.user_id)):
             binding, account = await self.bound(event)
             async with self.account_lock(account.id):
@@ -1585,12 +1592,18 @@ class Service:
                             task.pause_reason = "device"
                             task.next_check = task.expires_at
                             rule = await Store.recovery_rule(binding.id, account.id)
-                            if rule and nightly.before_expiry(rule, task) and account.plugin_device:
+                            can_migrate = account.can_migrate(binding.id)
+                            if rule and rule.immediate and can_migrate:
+                                task.recovery_pending = True
+                                recover_now = True
+                                waiting = "正在尝试升级旧登录。"
+                            elif rule and nightly.before_expiry(rule, task) and (account.plugin_device or can_migrate):
                                 waiting = f"设备休眠，将于北京时间 {rule.hour:02}:00 定时恢复。"
-                            elif not account.plugin_device:
-                                waiting = command_hint(EXTERNAL)
-                            elif rule and rule.hour >= 0:
-                                waiting += " 定时恢复赶不上本轮到期。"
+                            else:
+                                if not account.plugin_device:
+                                    waiting = self._device_hint(account)
+                                if rule and rule.hour >= 0 and not nightly.before_expiry(rule, task):
+                                    waiting += " 定时恢复赶不上本轮到期。"
                         elif account.renew_unsupported:
                             notice = await nightly.pause_notice(
                                 task, account, command_hint("当前凭据无法续期，请发送 wt恢复 或 wt登录 更新。")
@@ -1606,6 +1619,22 @@ class Service:
                     else:
                         action = f"已开启 {hours} 小时自动开箱，将立即检查左右宝箱。{waiting}"
                 answer = action
+        # check_task 自己按用户、账号顺序加锁。先提交新任务并释放两把锁，再走同一恢复入口。
+        if recover_now:
+            result = await nightly.check_task(self, task, None)
+            current = await Store.task(task.account_id)
+            if not current or current.run_id != task.run_id:
+                return ["任务已变更，请查看当前任务状态。"]
+            task = current
+            if task.status == "active":
+                account = await Store.account(task.account_id) or account
+                answer = f"已开启 {hours} 小时自动开箱。"
+                if account.plugin_device:
+                    answer += "已升级为机器人独立设备，电脑端可能进入休眠。"
+            else:
+                answer = f"已创建 {hours} 小时宝箱任务，暂停期间继续计时。" + command_hint(
+                    result or "尚未恢复，可发送 wt恢复 继续。"
+                )
         self.wake_notices()
         try:
             image = await self.cards.task_summary(account, task, event)
@@ -1719,16 +1748,11 @@ class Service:
         activated = False
         deadline = 0.0
         info = None
-        migrate = (
-            account.can_recover(binding.id)
-            and account.token_source != "manual"
-            and (
-                account.renew_unsupported
-                or (
-                    not account.plugin_device
-                    and (account.device_sleeping or (task is not None and task.pause_reason == "device"))
-                )
-            )
+        # 本人主动恢复即可升级旧会话。定时巡检仍先使用可用的旧凭据。
+        can_migrate = account.can_migrate(binding.id)
+        sleeping = account.device_sleeping or (task is not None and task.pause_reason == "device")
+        migrate = (can_migrate and (not nightly or sleeping)) or (
+            account.renew_unsupported and account.can_recover(binding.id)
         )
         if not exchanged and not migrate and account.token_state != "expired":
             try:
@@ -1742,11 +1766,17 @@ class Service:
                     allow_activate=account.plugin_device,
                 )
             except ApiError as error:
-                if not error.is_auth:
-                    if error.is_device_sleep:
-                        await self.mark_sleeping(account)
+                if error.is_device_sleep:
+                    await self.mark_sleeping(account)
+                    if not can_migrate:
+                        if not account.plugin_device:
+                            raise WuwaError(self._device_hint(account)) from None
+                        raise
+                    # 本次检查刚发现旧设备休眠，继续走下方已有的 SDK 换票流程。
+                elif error.is_auth:
+                    await self.expire_account(account, notify=False)
+                else:
                     raise
-                await self.expire_account(account, notify=False)
         candidate = LoginData.model_validate_json(account.pending_login) if account.pending_login else None
         if pending and not candidate:
             candidate = LoginData(
@@ -1858,7 +1888,9 @@ class Service:
             await self.resume_after_token(account, info)
             return ""
         prefix = "登录已恢复。" if exchanged else "登录态正常。"
-        if activated:
+        if can_migrate and exchanged and account.plugin_device:
+            prefix = "旧登录已升级为机器人独立设备，电脑端可能进入休眠。"
+        elif activated:
             prefix = ACTIVATED
         if account.renew_unsupported:
             prefix += command_hint("当前凭据无法续期，请通过 wt登录 或 wt添加token 更新。")
@@ -2327,7 +2359,7 @@ class Service:
                     reason = (
                         str(error)
                         if account.plugin_device or isinstance(error, DeviceRequired)
-                        else command_hint(EXTERNAL)
+                        else self._device_hint(account)
                     )
                     await self._pause_device(account, task, reason)
                     saved_state = self._task_state(task)
@@ -2687,8 +2719,10 @@ class Service:
                         if account.device_sleeping:
                             task = await Store.task(key)
                             if task and task.status == "active" and nightly.eligible(task):
-                                reason = command_hint(
-                                    "设备休眠，可发送 wt恢复。" if account.plugin_device else EXTERNAL
+                                reason = (
+                                    command_hint("设备休眠，可发送 wt恢复。")
+                                    if account.plugin_device
+                                    else self._device_hint(account)
                                 )
                                 await self._pause_device(account, task, reason)
                                 self.schedule(task)

@@ -10,8 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from .command_text import command_hint
-from .schema import ApiError, DataError, UserInfo, WuwaError, token_expiry
+from .schema import ApiError, DataError, UserInfo, token_expiry
 
 if TYPE_CHECKING:
     from .api import WuwaAPI
@@ -106,16 +105,15 @@ async def recover_device(
     try:
         info = await api.me(token, fresh=True)
     except ApiError as error:
-        if not error.is_device_sleep:
+        if not error.is_device_sleep or not allow_activate:
+            # 让调用方保留休眠信号，按凭据来源决定是否迁移。
             raise
         info = None
     if info is not None:
         if str(info.cuid) != cuid or info.is_domestic not in (None, domestic):
             raise DataError("账号或区服不一致，未切换设备。")
-    if not allow_activate:
-        if info is None:
-            raise WuwaError(command_hint(EXTERNAL))
-        return info, deadline, False
+        if not allow_activate:
+            return info, deadline, False
 
     expected = device_id or await api.device.for_account(device_key or cuid)
     if info is not None:
