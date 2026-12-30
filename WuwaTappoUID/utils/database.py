@@ -101,7 +101,7 @@ class Account(SQLModel, table=True):
     subscribe_role_names: str = Field(default="", sa_column=Column(Text, nullable=False))
     bag_snapshot: str = Field(default="", sa_column=Column(Text, nullable=False), repr=False)
 
-    # 改自 XWUID / core_kuro@a00e9fb 的 WavesUserSdk.select_record（GPL-3.0），增加桌宠区服条件。
+    # 按用户、平台、CUID 与区服查询桌宠账号。
     @classmethod
     @with_read_session
     async def select_record(

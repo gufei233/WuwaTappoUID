@@ -58,9 +58,7 @@ git clone https://github.com/gufei233/WuwaTappoUID.git gsuid_core/plugins/WuwaTa
 
 ## 致谢
 
-账号查询改自 XWUID 使用的 [core_kuro · WavesUserSdk.select_record](https://github.com/Loping151/core_kuro/blob/a00e9fb7ef9bad0ee82c36d775ffe7b90e9fbbbd/core_kuro/utils/database/waves_user_sdk.py#L30-L45)（[GPL-3.0](docs/licenses/core_kuro-GPL-3.0.txt)），按桌宠的 CUID 和区服适配。
-
-登录交互参考 [XutheringWavesUID](https://github.com/Loping151/XutheringWavesUID)，图片布局和素材参考 [XWUIDCollection](https://github.com/Loping151/XWUIDCollection)。[素材说明](WuwaTappoUID/assets/tappo/ATTRIBUTION.md)。所有《鸣潮》角色及素材版权归库洛游戏所有。
+部分代码与思路参考 [XutheringWavesUID](https://github.com/Loping151/XutheringWavesUID)，图片布局和素材参考 [XWUIDCollection](https://github.com/Loping151/XWUIDCollection)。[素材说明](WuwaTappoUID/assets/tappo/ATTRIBUTION.md)。所有《鸣潮》角色及素材版权归库洛游戏所有。
 
 首次从 0.1.50 升级到 0.1.51 或更新版本后，请完整重启 GsCore 进程；仅热重载插件不能接管旧运行任务。完成这次重启后，后续版本支持热重载交接。
 
