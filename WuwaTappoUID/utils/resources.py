@@ -295,7 +295,14 @@ class Resources:
                     if kind not in atlas_groups:
                         raise DataError("图鉴包含未识别的品类，保留原图鉴目录。")
                     mapping, images = atlas_groups[kind]
-                    mapped = mapping.get(str(entry.asset_id))
+                    atlas_id = str(entry.asset_id)
+                    # 同一批配件的图鉴与图片清单曾分批切换 ID，优先采用清单中的原始映射。
+                    if kind == "accessory" and atlas_id not in mapping:
+                        atlas_id = {
+                            ("1583", "accessory_1108.png"): "3222",
+                            ("1584", "accessory_1109.png"): "3225",
+                        }.get((atlas_id, entry.asset_name or ""), atlas_id)
+                    mapped = mapping.get(atlas_id)
                     if mapped is None or mapped.height_light_id is None:
                         raise DataError("图鉴条目缺少实际物品 ID 映射，保留原图鉴目录。")
                     asset_id = mapped.height_light_id
