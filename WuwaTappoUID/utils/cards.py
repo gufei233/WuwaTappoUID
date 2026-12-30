@@ -22,7 +22,7 @@ from .database import Account, ChestRecord, ChestTask, Store, identity
 from .formatting import mask_cuid
 from .render_cache import LocalImage, render_in_thread
 from .render_common import Header, Progress
-from .reply_card import TaskSnapshot, render_account, render_clicks, render_task
+from .reply_card import TaskSnapshot, render_account, render_clicks, render_task, stamp
 from .resources import Resources
 from .role_names import match_series_id, resolve_roles, resolve_series
 from .schema import (
@@ -399,6 +399,9 @@ class Cards:
         profile = await self.header(account, None, event)
         desktop_avatar = await self.desktop_avatar(account, info)
         rule = await Store.recovery_rule(identity(event.bot_id, event.user_id), account.id)
+        session_label = account.session_label
+        if account.device_sleeping and account.verified_at > 0:
+            session_label = f"设备休眠（快照 {stamp(account.verified_at)}）"
         return await render_in_thread(
             render_account,
             profile,
@@ -408,7 +411,8 @@ class Cards:
             snapshot,
             label,
             desktop_avatar,
-            account.session_label + " · " + (rule.label if rule else "手动恢复"),
+            session_label + " · " + (rule.label if rule else "手动恢复"),
+            account.device_sleeping,
         )
 
     async def click_summary(

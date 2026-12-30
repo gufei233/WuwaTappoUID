@@ -22,10 +22,12 @@ from .render_common import (
     fit,
     header,
     heading,
+    misans,
     rounded_mask,
     runs,
     s,
     shadow,
+    tappo,
     width_of,
 )
 from .render_common import (
@@ -173,6 +175,21 @@ def stats(canvas: Image.Image, draw: ImageDraw.ImageDraw, y: float, info: UserIn
         text(draw, x, y + 54, f"{value:,}", 29, BROWN, line=40, limit=194)
 
 
+def _grayscale_rgba(image: Image.Image) -> Image.Image:
+    alpha = image.getchannel("A")
+    gray = image.convert("L").convert("RGBA")
+    gray.putalpha(alpha)
+    return gray
+
+
+def _draw_sleep_zzz(draw: ImageDraw.ImageDraw) -> None:
+    color = (152, 128, 110)
+    stroke = CREAM + (255,)
+    for zx, zy, sz in ((116, 245, 9), (125, 235, 11), (134, 224, 14)):
+        font = tappo(sz) or misans(sz, 700)
+        draw.text((s(zx), s(zy)), "Z", font=font, fill=color, stroke_width=max(1, s(1.4)), stroke_fill=stroke)
+
+
 def render_account(
     profile: Header,
     info: UserInfo,
@@ -182,6 +199,7 @@ def render_account(
     subscription_text: str,
     desktop_avatar: bytes | None,
     recovery: str = "",
+    sleeping: bool = False,
 ) -> bytes:
     now = time.time()
     canvas, draw = base(profile, "账号信息", 757)
@@ -195,10 +213,21 @@ def render_account(
                 picture.crop(picture.getbbox()) as cropped,
                 fit(cropped, s(76), s(76)) as icon,
             ):
-                canvas.alpha_composite(icon, (s(60) + (s(76) - icon.width) // 2, s(231) + (s(76) - icon.height) // 2))
+                if sleeping:
+                    with _grayscale_rgba(icon) as gray_icon:
+                        canvas.alpha_composite(
+                            gray_icon,
+                            (s(60) + (s(76) - gray_icon.width) // 2, s(231) + (s(76) - gray_icon.height) // 2),
+                        )
+                else:
+                    canvas.alpha_composite(
+                        icon, (s(60) + (s(76) - icon.width) // 2, s(231) + (s(76) - icon.height) // 2)
+                    )
             drawn_avatar = True
         except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
             pass
+    if drawn_avatar and sleeping:
+        _draw_sleep_zzz(draw)
     if not drawn_avatar:
         text(draw, 98, 256, "头像暂不可用" if info.character is not None else "未设置", 13, SOFT, align="center")
     text(draw, 154, 249, info.display_name, 25, line=36, rounded=False, weight=700, limit=270)

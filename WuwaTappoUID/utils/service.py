@@ -1141,6 +1141,7 @@ class Service:
                 await Store.save(*batch, notice)
 
     async def info(self, event: Event) -> list[str | bytes]:
+        sleep_notice = ""
         async with self.user_lock(identity(event.bot_id, event.user_id)):
             binding, account = await self.bound(event, allow_expired=True)
             async with self.account_lock(account.id):
@@ -1159,11 +1160,21 @@ class Service:
                         raise
                     rule = await Store.recovery_rule(binding.id, account.id)
                     detail = str(error) if account.plugin_device else self._device_hint(account)
-                    return [f"{account.session_label} · {rule.label if rule else '手动恢复'}\n{detail}"]
+                    sleep_notice = f"{account.session_label} · {rule.label if rule else '手动恢复'}\n{detail}"
+                    if UserInfo.parse_saved(account.info) is None:
+                        return [sleep_notice]
                 task = await Store.task(account.id)
         self.wake_notices()
-        reply = await self.account_reply(account, task, event)
-        return reply
+        if sleep_notice:
+            try:
+                image = await self.cards.account_summary(account, task, event)
+            except SQLAlchemyError:
+                raise
+            except Exception as error:
+                log_exception("[WuwaTappoUID] 休眠账号信息图绘制失败，返回文字提示", error)
+                return [sleep_notice]
+            return [image, sleep_notice]
+        return await self.account_reply(account, task, event)
 
     async def query(self, event: Event, bag: bool = False, filters: BagFilter | None = None) -> list[str | bytes]:
         owner = identity(event.bot_id, event.user_id)
