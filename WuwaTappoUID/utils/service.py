@@ -447,26 +447,7 @@ class Service:
             await Store.save(*rows)
             self.schedule(task)
         elif not was_expired:
-            notices: list[Notice] = []
-            if notify:
-                # 没有运行中的任务时，只在有待判 NEW 的结果要留到登录恢复后才说明一次。
-                waiting = sorted(
-                    {
-                        notice.subscription_id
-                        for notice in await Store.notices(account.id)
-                        if notice.record_ids and not notice.new_checked
-                    }
-                )
-                message = self.expired_message(account, task.owner_id if task is not None else "")
-                notices = [
-                    Notice(
-                        subscription_id=subscription_id,
-                        account_id=account.id,
-                        text=f"{message}\n未发送的开箱结果将在登录恢复后补发。",
-                    )
-                    for subscription_id in waiting
-                ]
-            await Store.save(account, *notices)
+            await Store.save(account)
 
         self.api.retire_token(account.token)
         if was_active:
@@ -522,7 +503,7 @@ class Service:
                 account.verified_at = now
                 await Store.touch_account(account.id, now)
             return info
-        return await self.refresh(account, fresh=True, force_remote=True)
+        return await self.refresh(account, fresh=True)
 
     async def mark_sleeping(self, account: Account) -> None:
         account.device_sleeping = True
@@ -600,7 +581,7 @@ class Service:
         info = await self._activate_session(account)
         return await self.read_bag(account, fresh=True) if bag else info
 
-    async def refresh(self, account: Account, *, fresh: bool = False, force_remote: bool = False) -> UserInfo:
+    async def refresh(self, account: Account, *, fresh: bool = False, trust_clicks: bool = False) -> UserInfo:
         # 调用方进入账号锁前可能已读取绑定，锁内以数据库中最新 token 和本地快照为准。
         await self._reload_account(account)
         try:
@@ -616,8 +597,7 @@ class Service:
             raise DataError("服务端返回的 CUID 与绑定账号不一致，已停止本次操作。")
         if info.is_domestic is not None and info.is_domestic != account.domestic:
             raise DataError("服务端返回的区服与绑定账号不一致，已停止本次操作。")
-        if not force_remote:
-            info = info.merge_saved(account.info)
+        info = info.merge_saved(account.info, trust_clicks=trust_clicks)
         account.info = info.model_dump_json()
         account.verified_at = time.time()
         account.token_state = "ready"
@@ -2128,7 +2108,7 @@ class Service:
                             info = await self.refresh(account, fresh=True)
                             continue
                         if error.code == 70003:
-                            info = await self.refresh(account, fresh=True, force_remote=True)
+                            info = await self.refresh(account, fresh=True, trust_clicks=True)
                             if info.cooldown(side) <= time.time():
                                 try:
                                     info = await self.open_side(account, task, side, info)
@@ -2331,9 +2311,23 @@ class Service:
                         await Store.save(task)
                     self.unschedule(task.account_id)
                     return
-                # 不改变 started_at / expires_at；停机期间不补开历史轮次，轻微错峰避免同时突发。
-                task.next_check = task.expires_at if task.status == "paused" else time.time() + stagger
-                await Store.save(task)
+                # 不改变 started_at / expires_at；冷却或退避未到时直接沿用原排期，仅到期/待补写项错峰唤醒。
+                if task.status == "paused":
+                    target = task.expires_at
+                else:
+                    info = UserInfo.parse_saved(account.info) if account is not None else None
+                    retrying = (
+                        self.failures.attempts("check:" + key) > 0 or self.failures.network_attempts("check:" + key) > 0
+                    )
+                    if not retrying and (info is None or key in self._pending_opens):
+                        target = time.time() + stagger
+                    else:
+                        planned = self.next_wakeup(task, info, retry=retrying)
+                        now = time.time()
+                        target = planned if planned > now + 5 else now + stagger
+                if changed or abs(task.next_check - target) > 1.0:
+                    task.next_check = target
+                    await Store.save(task)
                 self.schedule(task)
 
     @tracked_method

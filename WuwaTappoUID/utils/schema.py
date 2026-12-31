@@ -268,12 +268,14 @@ class UserInfo(BaseModel):
         else:
             self.right_treasure_chest = max(self.right_treasure_chest, ms)
 
-    def merge_monotonic(self, local: "UserInfo") -> "UserInfo":
+    def merge_monotonic(self, local: "UserInfo", *, trust_clicks: bool = False) -> "UserInfo":
         if str(self.cuid) != str(local.cuid):
             return self
         return self.model_copy(
             update={
-                "total_click_count": max(self.total_click_count, local.total_click_count),
+                "total_click_count": (
+                    self.total_click_count if trust_clicks else max(self.total_click_count, local.total_click_count)
+                ),
                 "total_click_consume": max(self.total_click_consume, local.total_click_consume),
                 "left_treasure_chest": max(self.left_treasure_chest, local.left_treasure_chest),
                 "right_treasure_chest": max(self.right_treasure_chest, local.right_treasure_chest),
@@ -289,9 +291,9 @@ class UserInfo(BaseModel):
         except (ValidationError, ValueError):
             return None
 
-    def merge_saved(self, raw: str) -> "UserInfo":
+    def merge_saved(self, raw: str, *, trust_clicks: bool = False) -> "UserInfo":
         local = self.parse_saved(raw)
-        return self if local is None else self.merge_monotonic(local)
+        return self if local is None else self.merge_monotonic(local, trust_clicks=trust_clicks)
 
 
 class Item(BaseModel):

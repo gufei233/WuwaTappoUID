@@ -316,7 +316,7 @@ async def _flush_account_notices(service: "Service", key: str) -> None:
             try:
                 if account.token_state in ("expired", "recovering"):
                     items = None
-                    bag_waiting = bool(unchecked)
+                    bag_degraded = bool(unchecked)
                     await service.failures.success("notice-bag:" + key)
                 elif not service.failures.network_ready("notice-bag:" + key):
                     items = None
@@ -411,11 +411,10 @@ async def _flush_account_notices(service: "Service", key: str) -> None:
         if not available:
             await service.failures.success("notice-account:" + key)
             return
-    # 登录态失效或背包网络波动时：纯文字通知与已核对结果照常发，待判 NEW 的结果留到恢复后正常出图。
-    waiting = bag_waiting or (account is not None and account.token_state in ("expired", "recovering"))
+    # 背包网络波动或刚触发鉴权失效时：纯文字通知与已核对结果照常发，待判 NEW 的结果留到下一轮处理。
     results_delivered = False
     for subscription_id, (event, notices) in available.items():
-        if waiting:
+        if bag_waiting:
             notices = [notice for notice in notices if not notice.record_ids or notice.new_checked]
             if not notices:
                 continue

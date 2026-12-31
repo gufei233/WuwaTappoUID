@@ -34,6 +34,15 @@ class ArchiveBatchResult:
     quarantined: tuple[str, ...]
 
 
+@dataclass
+class _SummaryDelta:
+    first_at: float
+    quantity: int = 0
+    clicks: int = 0
+    fallback_result: str = ""
+    named_result: str = ""
+
+
 class HistoryArchive:
     @classmethod
     @with_session
@@ -60,9 +69,11 @@ class HistoryArchive:
             .limit(BATCH_SIZE)
         )
         records = list(result.scalars().all())
-        summaries: dict[tuple[str, int, str, str], ChestSummary] = {}
-        archived = []
-        quarantined = []
+        if not records:
+            return ArchiveBatchResult(0, 0, ())
+        deltas: dict[tuple[str, int, str, str], _SummaryDelta] = {}
+        archived: list[str] = []
+        quarantined: list[str] = []
         for record in records:
             if record.state != "success":
                 archived.append(record.id)
@@ -78,33 +89,57 @@ class HistoryArchive:
             asset_id = str(item.asset_id) if item is not None else ""
             rarity = str(item.rarity_type) if item is not None else ""
             clicks = item.click_consume if item is not None else 0
+            has_name = bool(item is not None and item.asset_name)
             day = int(
                 datetime.fromtimestamp(record.created_at, CHINA)
                 .replace(hour=0, minute=0, second=0, microsecond=0)
                 .timestamp()
             )
-            periods = (0, day) if day >= daily_cutoff else (0,)
-            for period in periods:
+            for period in (0, day) if day >= daily_cutoff else (0,):
                 key = record.account_id, period, asset_id, rarity
-                if key not in summaries:
-                    saved = await session.get(ChestSummary, key)
-                    summaries[key] = (
-                        saved
-                        if saved is not None
-                        else ChestSummary(
-                            account_id=record.account_id,
-                            day=period,
-                            asset_id=asset_id,
-                            rarity=rarity,
-                            first_at=record.created_at,
+                delta = deltas.get(key)
+                if delta is None:
+                    delta = _SummaryDelta(first_at=record.created_at)
+                    deltas[key] = delta
+                delta.quantity += 1
+                delta.clicks += clicks
+                delta.first_at = min(delta.first_at, record.created_at)
+                if has_name:
+                    delta.named_result = record.result
+                elif not delta.fallback_result and record.result:
+                    delta.fallback_result = record.result
+        if deltas:
+            rows = (
+                (
+                    await session.execute(
+                        select(ChestSummary).where(
+                            col(ChestSummary.account_id).in_({key[0] for key in deltas}),
+                            col(ChestSummary.day).in_({key[1] for key in deltas}),
+                            col(ChestSummary.asset_id).in_({key[2] for key in deltas}),
                         )
                     )
-                summary = summaries[key]
-                summary.quantity += 1
-                summary.clicks += clicks
-                summary.first_at = min(summary.first_at, record.created_at)
-                if not summary.result or (item is not None and item.asset_name):
-                    summary.result = record.result
+                )
+                .scalars()
+                .all()
+            )
+            existing = {(row.account_id, row.day, row.asset_id, row.rarity): row for row in rows}
+            for key, delta in deltas.items():
+                summary = existing.get(key)
+                if summary is None:
+                    summary = ChestSummary(
+                        account_id=key[0],
+                        day=key[1],
+                        asset_id=key[2],
+                        rarity=key[3],
+                        first_at=delta.first_at,
+                    )
+                summary.quantity += delta.quantity
+                summary.clicks += delta.clicks
+                summary.first_at = min(summary.first_at, delta.first_at)
+                if delta.named_result:
+                    summary.result = delta.named_result
+                elif not summary.result and delta.fallback_result:
+                    summary.result = delta.fallback_result
                 session.add(summary)
         # 写入汇总后再删除这批明细；失败或中断时整个事务回滚。
         await session.flush()
@@ -128,10 +163,10 @@ class HistoryArchive:
         stale = cutoff if stale_cutoff is None else stale_cutoff
         removed = 0
         # 保留 30 天供排查后自动清理已隔离异常开箱流水，释放关联通知和订阅。
-        quarantined = list(
+        quarantined_ids = list(
             (
                 await session.execute(
-                    select(ChestRecord)
+                    select(col(ChestRecord.id))
                     .where(ChestRecord.archive_error != "", ChestRecord.created_at < stale)
                     .order_by(col(ChestRecord.created_at), col(ChestRecord.id))
                     .limit(BATCH_SIZE)
@@ -140,18 +175,20 @@ class HistoryArchive:
             .scalars()
             .all()
         )
-        for record in quarantined:
-            await session.delete(record)
-        if quarantined:
-            await session.flush()
-            removed += len(quarantined)
+        if quarantined_ids:
+            await session.execute(
+                delete(ChestRecord)
+                .where(col(ChestRecord.id).in_(quarantined_ids))
+                .execution_options(synchronize_session=False)
+            )
+            removed += len(quarantined_ids)
         remaining = BATCH_SIZE - removed
         if remaining > 0:
             referenced = select(ChestRecord.id).where(ChestRecord.notice_id == Notice.id).correlate(Notice).exists()
-            notices = list(
+            notice_ids = list(
                 (
                     await session.execute(
-                        select(Notice)
+                        select(col(Notice.id))
                         .where(
                             col(Notice.delivery_state).in_(["submitted", "unroutable", "superseded"]),
                             Notice.finished_at < cutoff,
@@ -164,15 +201,17 @@ class HistoryArchive:
                 .scalars()
                 .all()
             )
-            for notice in notices:
-                await session.delete(notice)
-            removed += len(notices)
-            remaining -= len(notices)
+            if notice_ids:
+                await session.execute(
+                    delete(Notice).where(col(Notice.id).in_(notice_ids)).execution_options(synchronize_session=False)
+                )
+                removed += len(notice_ids)
+                remaining -= len(notice_ids)
         if remaining > 0:
-            synthesis = list(
+            synthesis_ids = list(
                 (
                     await session.execute(
-                        select(SynthesisRecord)
+                        select(col(SynthesisRecord.id))
                         .where(
                             or_(
                                 and_(
@@ -192,26 +231,49 @@ class HistoryArchive:
                 .scalars()
                 .all()
             )
-            for record in synthesis:
-                await session.delete(record)
-            removed += len(synthesis)
-            remaining -= len(synthesis)
+            if synthesis_ids:
+                await session.execute(
+                    delete(SynthesisRecord)
+                    .where(col(SynthesisRecord.id).in_(synthesis_ids))
+                    .execution_options(synchronize_session=False)
+                )
+                removed += len(synthesis_ids)
+                remaining -= len(synthesis_ids)
         if remaining > 0:
-            daily = list(
+            daily_keys = list(
                 (
                     await session.execute(
-                        select(ChestSummary)
+                        select(
+                            col(ChestSummary.account_id),
+                            col(ChestSummary.day),
+                            col(ChestSummary.asset_id),
+                            col(ChestSummary.rarity),
+                        )
                         .where(ChestSummary.day > 0, ChestSummary.day < daily_cutoff)
                         .order_by(col(ChestSummary.day))
                         .limit(remaining)
                     )
-                )
-                .scalars()
-                .all()
+                ).all()
             )
-            for summary in daily:
-                await session.delete(summary)
-            removed += len(daily)
+            if daily_keys:
+                await session.execute(
+                    delete(ChestSummary)
+                    .where(
+                        or_(
+                            *(
+                                and_(
+                                    col(ChestSummary.account_id) == account_id,
+                                    col(ChestSummary.day) == day,
+                                    col(ChestSummary.asset_id) == asset_id,
+                                    col(ChestSummary.rarity) == rarity,
+                                )
+                                for account_id, day, asset_id, rarity in daily_keys
+                            )
+                        )
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                removed += len(daily_keys)
         return removed
 
     @classmethod
